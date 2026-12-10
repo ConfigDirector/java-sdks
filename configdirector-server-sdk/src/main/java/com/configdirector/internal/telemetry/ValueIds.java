@@ -19,16 +19,15 @@ public final class ValueIds {
   private ValueIds() {}
 
   public static String generate(String value) {
-    byte[] digest = sha256().digest(value.getBytes(StandardCharsets.UTF_8));
+    byte[] digest = sha384().digest(value.getBytes(StandardCharsets.UTF_8));
     return toBase62(bigEndianLong(digest, 0), bigEndianLong(digest, Long.BYTES));
   }
 
-  private static MessageDigest sha256() {
+  private static MessageDigest sha384() {
     try {
-      return MessageDigest.getInstance("SHA-256");
-    } catch (NoSuchAlgorithmException impossible) {
-      // Every Java runtime is required to ship SHA-256.
-      throw new IllegalStateException("SHA-256 is unavailable on this runtime", impossible);
+      return MessageDigest.getInstance("SHA-384");
+    } catch (NoSuchAlgorithmException unavailable) {
+      throw new IllegalStateException("SHA-384 is unavailable on this runtime", unavailable);
     }
   }
 

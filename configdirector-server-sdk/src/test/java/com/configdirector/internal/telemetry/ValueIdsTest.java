@@ -20,9 +20,9 @@ class ValueIdsTest {
 
     @ParameterizedTest
     @CsvSource({
-      "hello, 1MoOW7eqAPjhZeoELVwO9G",
-      "world, 2Cg0gndCS8p6nDE5aa6LcI",
-      "42, 3VWjGpOwynZPh07ivDC56c",
+      "hello, 2jbLiz7aDmQcrA8EuwSGIV",
+      "world, 510G6Y2s0lTVeSansn7khQ",
+      "42, 4MWzvhfJy9K7HJY1IKHSl4",
     })
     void matches_what_the_other_sdks_produce(String value, String expected) {
       // Taken from the JavaScript SDK's suite: every SDK has to agree on these, or the same config
@@ -32,7 +32,7 @@ class ValueIdsTest {
 
     @Test
     void matches_the_other_sdks_for_the_empty_string() {
-      assertThat(ValueIds.generate("")).isEqualTo("6ve2WrOl3mnciB6WIL2fIa");
+      assertThat(ValueIds.generate("")).isEqualTo("1iyAr03mEvQQNyxDk93bYY");
     }
 
     @ParameterizedTest
@@ -49,8 +49,8 @@ class ValueIdsTest {
 
     @ParameterizedTest
     @CsvSource({
-      "seek-438, 01HIHOQ1EOGUUUxjw3XzTY",
-      "seek-465, 00LlHyAvF0ZgWilmdRpxJb",
+      "seek-390, 010X8XvDYFewDdoYu51FIe",
+      "seek-1036, 00JiDy9TFP6YEGnY5uFOfM",
     })
     void pads_a_digest_with_leading_zero_bytes(String value, String expected) {
       // These hash to a number small enough that its base62 form is shorter than the fixed width,

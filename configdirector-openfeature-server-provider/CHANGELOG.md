@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The provider now computes the IDs it reports to ConfigDirector for in-code default values with
+  SHA-384 instead of SHA-256. ConfigDirector resolves IDs reported under either algorithm, so nothing
+  changes in what you call or in the values served. The change is in `com.configdirector:server-sdk`,
+  which this release will require.
+
 ## [1.9.1] - 2026-11-07
 
 ### Fixed
