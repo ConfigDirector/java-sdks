@@ -12,6 +12,7 @@ public final class InvalidContextSubmissions {
 
   private final Map<String, Long> countsByKindSample = new LinkedHashMap<>();
   private long countBeyondSampleLimit;
+  private final Map<ContextSizeLimitReason, Long> countsBySizeLimit = new LinkedHashMap<>();
   private Instant startTime;
 
   public synchronized InvalidContextRecording record(String kindSample) {
@@ -33,15 +34,27 @@ public final class InvalidContextSubmissions {
         : InvalidContextRecording.BEYOND_SAMPLE_LIMIT;
   }
 
+  synchronized void recordOverSizeLimit(ContextSizeLimitReason reason) {
+    if (startTime == null) {
+      startTime = Instant.now();
+    }
+    countsBySizeLimit.merge(reason, 1L, Long::sum);
+  }
+
   public synchronized List<InvalidContextEntry> takeSnapshot() {
     Instant endTime = Instant.now();
     Instant start = startTime == null ? endTime : startTime;
-    List<InvalidContextEntry> entries = new ArrayList<>(countsByKindSample.size() + 1);
+    List<InvalidContextEntry> entries =
+        new ArrayList<>(countsByKindSample.size() + 1 + countsBySizeLimit.size());
     countsByKindSample.forEach(
-        (kindSample, count) -> entries.add(new InvalidContextEntry(start, endTime, count, kindSample)));
+        (kindSample, count) ->
+            entries.add(InvalidContextEntry.ofInvalidKind(start, endTime, count, kindSample)));
     if (countBeyondSampleLimit > 0) {
-      entries.add(new InvalidContextEntry(start, endTime, countBeyondSampleLimit, null));
+      entries.add(InvalidContextEntry.ofInvalidKind(start, endTime, countBeyondSampleLimit, null));
     }
+    countsBySizeLimit.forEach(
+        (reason, count) ->
+            entries.add(InvalidContextEntry.ofOverSizeLimit(start, endTime, count, reason)));
     clear();
     return List.copyOf(entries);
   }
@@ -49,6 +62,7 @@ public final class InvalidContextSubmissions {
   public synchronized void clear() {
     countsByKindSample.clear();
     countBeyondSampleLimit = 0;
+    countsBySizeLimit.clear();
     startTime = null;
   }
 }

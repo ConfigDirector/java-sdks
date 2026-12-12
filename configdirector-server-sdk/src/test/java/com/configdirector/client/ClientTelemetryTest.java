@@ -3,6 +3,9 @@ package com.configdirector.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.configdirector.ClientOptions;
 import com.configdirector.ConfigDirector;
 import com.configdirector.ConfigDirectorClient;
@@ -20,16 +23,20 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 class ClientTelemetryTest {
 
@@ -65,6 +72,10 @@ class ClientTelemetryTest {
   }
 
   private ConfigDirectorClient startedClient(Consumer<ClientOptions> customize) {
+    return startedClient(BUNDLE, customize);
+  }
+
+  private ConfigDirectorClient startedClient(String bundle, Consumer<ClientOptions> customize) {
     server =
         start(
             session -> {
@@ -72,13 +83,13 @@ class ClientTelemetryTest {
                 telemetryBodies.add(session.bodyAsString());
                 session.respond(200, "Content-Length: 0", "Connection: close");
               } else {
-                byte[] body = BUNDLE.getBytes(StandardCharsets.UTF_8);
+                byte[] body = bundle.getBytes(StandardCharsets.UTF_8);
                 session.respond(
                     200,
                     "Content-Type: application/json",
                     "Content-Length: " + body.length,
                     "Connection: close");
-                session.send(BUNDLE);
+                session.send(bundle);
               }
               session.close();
             });
@@ -499,6 +510,127 @@ class ClientTelemetryTest {
       }
       assertThat(invalidContextsOf(second)).hasSize(1);
       invalidContextEntry(second, "Device");
+    }
+  }
+
+  @Nested
+  @DisplayName("contexts over a context size limit")
+  class ContextsOverASizeLimit {
+
+    private static final AtomicInteger LOGGERS = new AtomicInteger();
+    private static final String IDENTIFIER_OF_257_CHARACTERS = "7".repeat(257);
+
+    private static final String GREETING_BY_IDENTIFIER_AND_PLAN =
+        """
+        {"timestamp":"t1","configs":{"greeting":{"id":"c1","key":"greeting","type":"string",
+         "target":{"defaultValue":"hello","defaultValueId":"dv-1","rules":[
+          {"id":"r-identifier","type":"conditional","order":1,"target":"value",
+           "value":"hello long identifier","valueId":"rv-identifier","conditions":[
+            {"id":"c-identifier","kind":"attribute","attribute":"identifier",
+             "operator":"is one of","targetType":"text","targetValues":["\
+        """
+            + IDENTIFIER_OF_257_CHARACTERS
+            + """
+        "]}]},
+          {"id":"r-plan","type":"conditional","order":2,"target":"value",
+           "value":"hello enterprise","valueId":"rv-plan","conditions":[
+            {"id":"c-plan","kind":"attribute","attribute":"traits","trait":"/plan",
+             "operator":"is one of","targetType":"text","targetValues":["enterprise"]}]}]}}}}
+        """;
+
+    private final ch.qos.logback.classic.Logger logger =
+        (ch.qos.logback.classic.Logger)
+            LoggerFactory.getLogger("contexts-over-a-size-limit-" + LOGGERS.incrementAndGet());
+    private final ListAppender<ILoggingEvent> appender = new ListAppender<>();
+
+    @BeforeEach
+    void attachAppender() {
+      appender.start();
+      logger.addAppender(appender);
+    }
+
+    @AfterEach
+    void detachAppender() {
+      logger.detachAppender(appender);
+    }
+
+    private ConfigDirectorClient readyClientLoggingToTheAppender() {
+      startedClient(GREETING_BY_IDENTIFIER_AND_PLAN, options -> options.logger(logger));
+      client.initialize();
+      return client;
+    }
+
+    private List<String> warningsAndErrors() {
+      return appender.list.stream()
+          .filter(event -> event.getLevel().isGreaterOrEqual(Level.WARN))
+          .map(ILoggingEvent::getFormattedMessage)
+          .toList();
+    }
+
+    private static JsonObject invalidContextEntryWithReason(JsonObject report, String reason) {
+      assertThat(invalidContextsOf(report)).hasSize(1);
+      JsonObject entry = invalidContextsOf(report).get(0).getAsJsonObject();
+      assertThat(entry.getAsJsonObject("event").keySet()).containsExactly("reason");
+      assertThat(entry.getAsJsonObject("event").get("reason").getAsString()).isEqualTo(reason);
+      return entry;
+    }
+
+    @Test
+    void evaluates_with_traits_of_65_537_bytes_of_json_logs_nothing_and_reports_traits_too_large_without_capturing_the_context() {
+      String note = "x".repeat(65_537 - "{\"note\":\"\",\"plan\":\"enterprise\"}".length());
+      Context enterprise =
+          Context.builder().id("42").trait("plan", "enterprise").trait("note", note).build();
+
+      String greeting =
+          readyClientLoggingToTheAppender().getString("greeting", "fallback", enterprise);
+
+      assertThat(greeting).isEqualTo("hello enterprise");
+      JsonObject report = reportAfterClosing();
+      assertThat(warningsAndErrors()).isEmpty();
+      assertThat(contextsOf(report)).isEmpty();
+      JsonObject invalidContextEntry = invalidContextEntryWithReason(report, "traits-too-large");
+      assertThat(invalidContextEntry.get("count").getAsInt()).isEqualTo(1);
+      assertThat(evaluationsOf(report)).hasSize(1);
+      assertThat(eventOf(report, 0).get("contextId").getAsString()).isEqualTo("42");
+      assertThat(eventOf(report, 0).getAsJsonObject("evaluatedValue").get("value").getAsString())
+          .isEqualTo("hello enterprise");
+    }
+
+    @Test
+    void returns_the_served_value_for_a_context_whose_traits_contain_themselves() {
+      Map<String, Object> containsItself = new HashMap<>();
+      containsItself.put("itself", containsItself);
+      Context enterprise =
+          Context.builder()
+              .id("42")
+              .trait("plan", "enterprise")
+              .trait("loop", containsItself)
+              .build();
+
+      String greeting =
+          readyClientLoggingToTheAppender().getValue("greeting", "fallback", enterprise);
+
+      assertThat(greeting).isEqualTo("hello enterprise");
+    }
+
+    @Test
+    void evaluates_with_an_identifier_of_257_characters_logs_nothing_and_reports_identifier_too_long_without_capturing_the_context() {
+      Context longIdentifier = Context.builder().id(IDENTIFIER_OF_257_CHARACTERS).build();
+
+      String greeting =
+          readyClientLoggingToTheAppender().getString("greeting", "fallback", longIdentifier);
+
+      assertThat(greeting).isEqualTo("hello long identifier");
+      JsonObject report = reportAfterClosing();
+      assertThat(warningsAndErrors()).isEmpty();
+      assertThat(contextsOf(report)).isEmpty();
+      JsonObject invalidContextEntry = invalidContextEntryWithReason(report, "identifier-too-long");
+      assertThat(invalidContextEntry.get("count").getAsInt()).isEqualTo(1);
+      assertThat(evaluationsOf(report)).hasSize(1);
+      assertThat(eventOf(report, 0).get("contextId").getAsString())
+          .isEqualTo(IDENTIFIER_OF_257_CHARACTERS);
+      assertThat(eventOf(report, 0).getAsJsonObject("evaluatedValue").get("value").getAsString())
+          .isEqualTo("hello long identifier");
     }
   }
 

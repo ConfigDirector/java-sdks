@@ -4,13 +4,24 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-public record InvalidContextEntry(Instant startTime, Instant endTime, long count, String kindSample) {
+public record InvalidContextEntry(
+    Instant startTime, Instant endTime, long count, String reason, String kindSample) {
 
-  private static final String REASON = "invalid-context-kind";
+  private static final String INVALID_CONTEXT_KIND_REASON = "invalid-context-kind";
+
+  static InvalidContextEntry ofInvalidKind(
+      Instant startTime, Instant endTime, long count, String kindSample) {
+    return new InvalidContextEntry(startTime, endTime, count, INVALID_CONTEXT_KIND_REASON, kindSample);
+  }
+
+  static InvalidContextEntry ofOverSizeLimit(
+      Instant startTime, Instant endTime, long count, ContextSizeLimitReason reason) {
+    return new InvalidContextEntry(startTime, endTime, count, reason.wireName(), null);
+  }
 
   public Map<String, Object> toWire() {
     Map<String, Object> event = new LinkedHashMap<>();
-    event.put("reason", REASON);
+    event.put("reason", reason);
     if (kindSample != null) {
       event.put("kindSample", kindSample);
     }

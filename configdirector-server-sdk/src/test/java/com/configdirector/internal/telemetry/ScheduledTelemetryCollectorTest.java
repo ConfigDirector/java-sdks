@@ -1,6 +1,7 @@
 package com.configdirector.internal.telemetry;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.awaitility.Awaitility.await;
 
 import ch.qos.logback.classic.Level;
@@ -253,6 +254,187 @@ class ScheduledTelemetryCollectorTest {
 
       assertThat(reporter.lastReport().droppedContexts()).isEqualTo(2);
       assertThat(reporter.lastReport().contexts()).hasSize(30);
+    }
+  }
+
+  @Nested
+  @DisplayName("captured contexts over the context size limits")
+  class ContextsOverTheSizeLimits {
+
+    private Map<String, Object> traitsOfJsonBytes(int bytes) {
+      return Map.of("note", "a".repeat(bytes - "{\"note\":\"\"}".length()));
+    }
+
+    private void recordEvaluationFor(ScheduledTelemetryCollector collector, Context context) {
+      collector.recordEvaluation(
+          evaluation("a", "hello", context), "fallback", ConfigType.STRING, null, null);
+    }
+
+    @Test
+    void captures_a_context_at_the_identifier_name_and_traits_limits_whole() {
+      ScheduledTelemetryCollector collector = collector();
+      Context context =
+          Context.builder()
+              .id("i".repeat(256))
+              .name("n".repeat(256))
+              .traits(traitsOfJsonBytes(65_536))
+              .build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().contexts()).containsExactly(context);
+      assertThat(reporter.lastReport().invalidContexts()).isEmpty();
+    }
+
+    @Test
+    void leaves_a_context_with_an_identifier_of_257_characters_out_records_identifier_too_long_once_per_evaluation_and_keeps_the_evaluations() {
+      ScheduledTelemetryCollector collector = collector();
+      String identifier = "i".repeat(257);
+      recordEvaluationFor(collector, Context.builder().id(identifier).build());
+      recordEvaluationFor(collector, Context.builder().id(identifier).build());
+
+      collector.flush();
+
+      EventReport report = reporter.lastReport();
+      assertThat(report.contexts()).isEmpty();
+      assertThat(report.droppedContexts()).isZero();
+      assertThat(report.invalidContexts())
+          .extracting(
+              InvalidContextEntry::reason,
+              InvalidContextEntry::count,
+              InvalidContextEntry::kindSample)
+          .containsExactly(tuple("identifier-too-long", 2L, null));
+      assertThat(report.evaluations())
+          .singleElement()
+          .satisfies(
+              entry -> {
+                assertThat(entry.count()).isEqualTo(2);
+                assertThat(entry.event().contextId()).isEqualTo(identifier);
+                assertThat(entry.event().contextKind()).isEqualTo("user");
+              });
+    }
+
+    @Test
+    void leaves_a_context_with_a_name_of_257_characters_out_and_records_name_too_long() {
+      ScheduledTelemetryCollector collector = collector();
+      recordEvaluationFor(collector, Context.builder().id("42").name("n".repeat(257)).build());
+
+      collector.flush();
+
+      EventReport report = reporter.lastReport();
+      assertThat(report.contexts()).isEmpty();
+      assertThat(report.invalidContexts())
+          .extracting(InvalidContextEntry::reason, InvalidContextEntry::count)
+          .containsExactly(tuple("name-too-long", 1L));
+      assertThat(report.evaluations().get(0).event().contextId()).isEqualTo("42");
+    }
+
+    @Test
+    void leaves_a_context_with_traits_of_65_537_bytes_of_json_out_and_records_traits_too_large() {
+      ScheduledTelemetryCollector collector = collector();
+      Context context = Context.builder().id("42").traits(traitsOfJsonBytes(65_537)).build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      EventReport report = reporter.lastReport();
+      assertThat(report.contexts()).isEmpty();
+      assertThat(report.invalidContexts())
+          .extracting(InvalidContextEntry::reason, InvalidContextEntry::count)
+          .containsExactly(tuple("traits-too-large", 1L));
+      assertThat(report.evaluations().get(0).event().contextId()).isEqualTo("42");
+    }
+
+    @Test
+    void records_identifier_too_long_for_a_context_over_the_identifier_and_the_traits_limits() {
+      ScheduledTelemetryCollector collector = collector();
+      recordEvaluationFor(
+          collector,
+          Context.builder().id("i".repeat(257)).traits(traitsOfJsonBytes(65_537)).build());
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().invalidContexts())
+          .extracting(InvalidContextEntry::reason, InvalidContextEntry::count)
+          .containsExactly(tuple("identifier-too-long", 1L));
+    }
+
+    @Test
+    void counts_an_identifier_of_256_characters_outside_the_basic_multilingual_plane_as_256_characters() {
+      ScheduledTelemetryCollector collector = collector();
+      Context context = Context.builder().id("😀".repeat(256)).build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().contexts()).containsExactly(context);
+      assertThat(reporter.lastReport().invalidContexts()).isEmpty();
+    }
+
+    @Test
+    void measures_the_traits_in_utf_8_bytes() {
+      ScheduledTelemetryCollector collector = collector();
+      Context context = Context.builder().id("42").trait("note", "あ".repeat(21_843)).build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().contexts()).isEmpty();
+      assertThat(reporter.lastReport().invalidContexts())
+          .extracting(InvalidContextEntry::reason)
+          .containsExactly("traits-too-large");
+    }
+
+    @Test
+    void measures_the_traits_as_the_report_writes_them_with_a_whole_double_written_without_a_fraction() {
+      ScheduledTelemetryCollector collector = collector();
+      Context context =
+          Context.builder()
+              .id("42")
+              .trait("note", "a".repeat(65_536 - "{\"note\":\"\",\"seats\":3}".length()))
+              .trait("seats", 3.0)
+              .build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().contexts()).containsExactly(context);
+      assertThat(reporter.lastReport().invalidContexts()).isEmpty();
+    }
+
+    @Test
+    void treats_traits_that_cannot_be_written_as_json_as_within_the_traits_limit() {
+      ScheduledTelemetryCollector collector = collector();
+      Object withoutATextForm =
+          new Object() {
+            @Override
+            public String toString() {
+              throw new IllegalStateException("no text form");
+            }
+          };
+      Context context = Context.builder().id("42").trait("note", withoutATextForm).build();
+      recordEvaluationFor(collector, context);
+
+      collector.flush();
+
+      assertThat(reporter.lastReport().contexts()).containsExactly(context);
+      assertThat(reporter.lastReport().invalidContexts()).isEmpty();
+      assertThat(reporter.lastReport().evaluations().get(0).event().contextId()).isEqualTo("42");
+    }
+
+    @Test
+    void a_flush_starts_the_counts_of_contexts_over_the_size_limits_over() {
+      ScheduledTelemetryCollector collector = collector();
+      recordEvaluationFor(collector, Context.builder().id("i".repeat(257)).build());
+      collector.flush();
+
+      recordEvaluationFor(collector, Context.builder().id("i".repeat(257)).build());
+      collector.flush();
+
+      assertThat(reporter.lastReport().invalidContexts())
+          .extracting(InvalidContextEntry::reason, InvalidContextEntry::count)
+          .containsExactly(tuple("identifier-too-long", 1L));
     }
   }
 

@@ -74,8 +74,6 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
     schedule(options.initialFlushDelay());
   }
 
-  // On the client's hot path, so it returns without doing any appreciable work: rendering is
-  // cheap, and the hashing an oversized value needs waits for the flush thread.
   @Override
   public void recordEvaluation(
       ConfigEvaluation evaluation,
@@ -89,7 +87,13 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
 
     ReportedContext reportedContext = ReportedContext.of(evaluation.context());
     if (reportedContext.identifier() != null) {
-      contexts.add(reportedContext.kind(), reportedContext.identifier(), evaluation.context());
+      ContextSizeLimitReason sizeLimitReason =
+          ContextSizeLimits.firstSizeLimitPassedBy(evaluation.context());
+      if (sizeLimitReason == null) {
+        contexts.add(reportedContext.kind(), reportedContext.identifier(), evaluation.context());
+      } else {
+        invalidContexts.recordOverSizeLimit(sizeLimitReason);
+      }
     }
 
     events.push(

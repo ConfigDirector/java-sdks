@@ -3,6 +3,8 @@ package com.configdirector.internal.telemetry;
 import com.configdirector.Context;
 import com.configdirector.internal.ContextKinds;
 import com.configdirector.internal.SdkIdentity;
+import com.configdirector.internal.telemetry.TelemetryReportSizeLimit.BoundedTelemetryReport;
+import com.configdirector.internal.telemetry.TelemetryReportSizeLimit.TelemetryReportWriter;
 import com.configdirector.internal.transport.ConfigDirectorConnectionException;
 import com.configdirector.internal.transport.HttpClient;
 import com.configdirector.internal.transport.HttpResponse;
@@ -71,12 +73,25 @@ public final class HttpEventReporter implements EventReporter {
       return ReporterResponse.SUCCEEDED;
     }
 
-    ReporterResponse response =
-        send(TelemetryJson.stringify(payload(report)).getBytes(StandardCharsets.UTF_8));
+    ReporterResponse response = send(boundedBodyOf(report).getBytes(StandardCharsets.UTF_8));
     if (response.fatal()) {
       sendRequests = false;
     }
     return response;
+  }
+
+  private String boundedBodyOf(EventReport report) {
+    BoundedTelemetryReport boundedReport =
+        TelemetryReportSizeLimit.boundTelemetryReport(report, new EventReportWriter());
+    if (boundedReport instanceof BoundedTelemetryReport.EntriesLeftOut entriesLeftOut) {
+      logger.warn(
+          "[EventReporter] The telemetry report reached the telemetry report size limit of {} "
+              + "bytes. {} evaluations and {} captured contexts were not reported.",
+          TelemetryReportSizeLimit.BYTES,
+          entriesLeftOut.evaluationsLeftOut(),
+          entriesLeftOut.capturedContextsLeftOut());
+    }
+    return boundedReport.body();
   }
 
   private Map<String, Object> payload(EventReport report) {
@@ -125,6 +140,24 @@ public final class HttpEventReporter implements EventReporter {
       wire.put("traits", context.traits());
     }
     return wire;
+  }
+
+  private final class EventReportWriter implements TelemetryReportWriter {
+
+    @Override
+    public String evaluationJsonOf(AggregatedEvent evaluation) {
+      return TelemetryJson.stringify(evaluation.toWire());
+    }
+
+    @Override
+    public String capturedContextJsonOf(Context capturedContext) {
+      return TelemetryJson.stringify(contextToWire(capturedContext));
+    }
+
+    @Override
+    public String bodyOf(EventReport report) {
+      return TelemetryJson.stringify(payload(report));
+    }
   }
 
   private static boolean endsTelemetry(int status) {
