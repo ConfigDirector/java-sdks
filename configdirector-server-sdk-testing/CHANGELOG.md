@@ -10,6 +10,14 @@ checks when a test client is created.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-15
+
+### Changed
+
+- Released with `com.configdirector:server-sdk` 1.12.0, whose changes are in how a client connects
+  to ConfigDirector and sends telemetry. A test client does neither, so its behavior and the testing
+  API are unchanged.
+
 ## [1.11.1] - 2026-11-07
 
 ### Fixed
