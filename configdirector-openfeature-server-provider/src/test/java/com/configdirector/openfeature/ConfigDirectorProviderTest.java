@@ -9,7 +9,11 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.configdirector.ClientOptions;
+import com.configdirector.ConfigDirectorClient;
 import com.configdirector.ConnectionMode;
+import com.configdirector.ConnectionOptions;
+import com.configdirector.internal.Sleeper;
+import com.configdirector.internal.client.ProviderTestClients;
 import dev.openfeature.sdk.Client;
 import dev.openfeature.sdk.ErrorCode;
 import dev.openfeature.sdk.EvaluationContext;
@@ -46,6 +50,7 @@ class ConfigDirectorProviderTest {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(5);
   private static final Duration WINDOW_FOR_AN_EARLY_READY = Duration.ofMillis(300);
+  private static final double RANDOM_FRACTION_OF_THE_SHORTEST_WAIT = 0;
 
   private FakeConfigDirectorServer server;
   private OpenFeatureAPI api;
@@ -146,6 +151,16 @@ class ConfigDirectorProviderTest {
   private ConfigDirectorProvider provider(Duration timeout, Executor readinessCheckExecutor) {
     return new ConfigDirectorProvider(
         "sdk-key", connectingToTheServer(timeout), readinessCheckExecutor);
+  }
+
+  private ConfigDirectorProvider providerWaitingOn(Sleeper sleeper) {
+    ConfigDirectorClient client =
+        ProviderTestClients.clientWaitingOn(
+            sleeper,
+            RANDOM_FRACTION_OF_THE_SHORTEST_WAIT,
+            ConnectionOptions.builder().url(server.url()).timeout(TIMEOUT).build(),
+            LoggerFactory.getLogger(ConfigDirectorProviderTest.class));
+    return new ConfigDirectorProvider(client, readinessCheck -> new Thread(readinessCheck).start());
   }
 
   private Client clientServing(String bundle) {
@@ -805,6 +820,28 @@ class ConfigDirectorProviderTest {
     assertThat(client.getProviderState()).isEqualTo(ProviderState.ERROR);
     assertThat(details.getValue()).isFalse();
     assertThat(details.getErrorCode()).isEqualTo(ErrorCode.PROVIDER_NOT_READY);
+  }
+
+  @Test
+  void reports_ready_once_when_a_retry_is_accepted_after_configdirector_rejected_the_sdk_key() {
+    List<EventDetails> ready = new CopyOnWriteArrayList<>();
+    api.onProviderReady(ready::add);
+    server.send(bundleOf(config("show-banner", "boolean", "true")));
+    server.rejectTheSdkKey();
+    ManualSleeper sleeper = new ManualSleeper();
+    Client client = api.getClient();
+    Throwable failure =
+        catchThrowable(() -> api.setProviderAndWait(providerWaitingOn(sleeper)));
+    ProviderState stateAfterTheRejection = client.getProviderState();
+
+    server.acceptTheSdkKey();
+    sleeper.letTheNextWaitElapse();
+
+    await().atMost(TIMEOUT).until(() -> client.getBooleanValue("show-banner", false));
+    assertThat(failure).isInstanceOf(ProviderNotReadyError.class);
+    assertThat(stateAfterTheRejection).isEqualTo(ProviderState.ERROR);
+    assertThat(ready).hasSize(1);
+    assertThat(client.getProviderState()).isEqualTo(ProviderState.READY);
   }
 
   @Test

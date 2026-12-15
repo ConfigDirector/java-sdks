@@ -1,9 +1,11 @@
 package com.configdirector.internal.transport;
 
+import com.configdirector.internal.transport.Retries.FailedPoll;
+import com.configdirector.internal.transport.Retries.RetryOfAFailedRequest;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
@@ -21,16 +23,15 @@ public class PollingTransport implements Transport {
   private final Duration interval;
 
   private final Object lock = new Object();
-  private final AtomicBoolean fatal = new AtomicBoolean();
+  private final AtomicBoolean urlUnusable = new AtomicBoolean();
   private final AtomicReference<String> lastUpdateTimestamp = new AtomicReference<>();
   private final String sessionId = UUID.randomUUID().toString();
 
   private CountDownLatch stop = new CountDownLatch(0);
   private Thread poller;
-
-  // The first fetch happens before the poller starts, so without this a close() landing in that
-  // gap finds no thread to stop and the fetch then starts one nothing will stop.
-  private boolean closed;
+  private int connectionGeneration;
+  private int rejectionsInARow;
+  private Duration waitBeforeTheScheduledPoll;
 
   public PollingTransport(TransportOptions options) {
     this.options = options;
@@ -41,18 +42,12 @@ public class PollingTransport implements Transport {
 
   @Override
   public void connect(Duration timeout) {
-    synchronized (lock) {
-      closed = false;
+    if (urlUnusable.get()) {
+      logger.warn(
+          "[PollingTransport] There was a prior unrecoverable error. Ignoring attempt to reconnect.");
+      return;
     }
-    try {
-      fetch(timeout);
-    } finally {
-      // A transient failure on the first fetch must not leave the SDK without a connection, so
-      // polling starts either way. An unrecoverable one has already closed the transport.
-      if (!fatal.get()) {
-        startPolling(timeout);
-      }
-    }
+    pollThenSchedule(beginConnection(), timeout, true);
   }
 
   @Override
@@ -71,7 +66,7 @@ public class PollingTransport implements Transport {
     Thread thread;
     CountDownLatch signal;
     synchronized (lock) {
-      closed = true;
+      connectionGeneration++;
       thread = poller;
       poller = null;
       signal = stop;
@@ -97,26 +92,119 @@ public class PollingTransport implements Transport {
     return sessionId;
   }
 
-  private void startPolling(Duration timeout) {
-    if (interval.isZero()) {
+  private int beginConnection() {
+    synchronized (lock) {
+      stop.countDown();
+      poller = null;
+      return ++connectionGeneration;
+    }
+  }
+
+  private void pollThenSchedule(
+      int connection, Duration timeout, boolean applicationAskedForThePoll) {
+    PollOutcome outcome;
+    try {
+      ConfigDirectorConnectionException failure = failureOfPoll(timeout);
+      synchronized (lock) {
+        outcome = outcomeOfPoll(connection, failure, applicationAskedForThePoll);
+      }
+    } catch (RuntimeException unexpected) {
+      schedulePollAfter(interval, connection, timeout);
+      throw unexpected;
+    }
+
+    if (outcome instanceof PollOutcome.Accepted) {
+      schedulePollAfter(interval, connection, timeout);
+    } else if (outcome instanceof PollOutcome.RejectionReportedInFull rejection) {
+      schedulePollAfter(rejection.waitBeforeTheNextPoll(), connection, timeout);
+      throw rejection.error();
+    } else if (outcome instanceof PollOutcome.RejectionLoggedAsAWarning rejection) {
+      schedulePollAfter(rejection.waitBeforeTheNextPoll(), connection, timeout);
+      logger.warn("[PollingTransport] {}", rejection.warning());
+    } else if (outcome instanceof PollOutcome.AnotherFailure failure) {
+      schedulePollAfter(failure.waitBeforeTheNextPoll(), connection, timeout);
+      throw failure.error();
+    } else if (outcome instanceof PollOutcome.FailedForAReplacedConnection failure) {
+      throw failure.error();
+    } else if (outcome instanceof PollOutcome.AcceptedForAReplacedConnection) {
       return;
     }
+  }
+
+  private PollOutcome outcomeOfPoll(
+      int connection, ConfigDirectorConnectionException failure, boolean applicationAskedForThePoll) {
+    if (connection != connectionGeneration) {
+      return failure == null
+          ? new PollOutcome.AcceptedForAReplacedConnection()
+          : new PollOutcome.FailedForAReplacedConnection(failure);
+    }
+    if (failure == null) {
+      rejectionsInARow = 0;
+      return new PollOutcome.Accepted();
+    }
+
+    RetryOfAFailedRequest retry =
+        Retries.retryOfAFailedPoll(
+            new FailedPoll(
+                Retries.isRejectionStatus(failure.status()),
+                rejectionsInARow,
+                applicationAskedForThePoll,
+                options.randomFractions().getAsDouble(),
+                interval));
+    rejectionsInARow = retry.rejectionsInARow();
+    Duration wait = retry.waitBeforeTheNextAttempt();
+
+    if (retry instanceof RetryOfAFailedRequest.RejectionReportedInFull) {
+      return new PollOutcome.RejectionReportedInFull(
+          wait,
+          new ConfigDirectorConnectionException(
+              failure.getMessage() + ". " + nextAttemptInWords(wait), failure.status()));
+    }
+    if (retry instanceof RetryOfAFailedRequest.RejectionLoggedAsAWarning) {
+      return new PollOutcome.RejectionLoggedAsAWarning(
+          wait, failure.getMessage() + " again. " + nextAttemptInWords(wait));
+    }
+    return new PollOutcome.AnotherFailure(wait, failure);
+  }
+
+  private static String nextAttemptInWords(Duration wait) {
+    return "The client will try again in " + Retries.waitInWords(wait) + ".";
+  }
+
+  private void schedulePollAfter(Duration wait, int connection, Duration timeout) {
     synchronized (lock) {
-      if (closed || poller != null) {
+      if (interval.isZero() || connection != connectionGeneration) {
+        return;
+      }
+      waitBeforeTheScheduledPoll = wait;
+      if (poller != null) {
         return;
       }
       CountDownLatch signal = new CountDownLatch(1);
       stop = signal;
-      poller = new Thread(() -> poll(timeout, signal), "configdirector-polling");
+      poller =
+          new Thread(() -> pollOnSchedule(connection, timeout, signal), "configdirector-polling");
       poller.setDaemon(true);
       poller.start();
     }
   }
 
-  private void poll(Duration timeout, CountDownLatch signal) {
-    while (!awaitInterval(signal)) {
+  private Optional<Duration> takeTheWaitBeforeTheScheduledPoll(int connection) {
+    synchronized (lock) {
+      if (connection != connectionGeneration || waitBeforeTheScheduledPoll == null) {
+        return Optional.empty();
+      }
+      Duration wait = waitBeforeTheScheduledPoll;
+      waitBeforeTheScheduledPoll = null;
+      return Optional.of(wait);
+    }
+  }
+
+  private void pollOnSchedule(int connection, Duration timeout, CountDownLatch signal) {
+    Optional<Duration> wait = takeTheWaitBeforeTheScheduledPoll(connection);
+    while (wait.isPresent() && !stopSignaledWithin(signal, wait.get())) {
       try {
-        fetch(timeout);
+        pollThenSchedule(connection, timeout, false);
       } catch (ConfigDirectorConnectionException error) {
         logger.error("[PollingTransport] Error during polling", error);
       } catch (RuntimeException error) {
@@ -124,35 +212,33 @@ public class PollingTransport implements Transport {
         logger.error("[PollingTransport] Polling stopped unexpectedly", error);
         return;
       }
-      if (fatal.get()) {
-        return;
-      }
+      wait = takeTheWaitBeforeTheScheduledPoll(connection);
     }
   }
 
-  private boolean awaitInterval(CountDownLatch signal) {
+  private boolean stopSignaledWithin(CountDownLatch signal, Duration wait) {
     try {
-      return signal.await(interval.toNanos(), TimeUnit.NANOSECONDS);
+      return options.sleeper().stopSignaledWithin(signal, wait);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       return true;
     }
   }
 
-  private void fetch(Duration timeout) {
-    if (fatal.get()) {
-      logger.warn(
-          "[PollingTransport] There was a prior unrecoverable error. Ignoring attempt to reconnect.");
-      return;
+  private ConfigDirectorConnectionException failureOfPoll(Duration timeout) {
+    try {
+      fetch(timeout);
+      return null;
+    } catch (ConfigDirectorConnectionException failure) {
+      return failure;
     }
+  }
 
+  private void fetch(Duration timeout) {
     HttpResponse response = post(timeout);
     if (!response.ok()) {
-      if (Transports.isFatalStatus(response.status())) {
-        throw failFatally(Transports.fatalStatusError(response.status(), response.body()));
-      }
       throw new ConfigDirectorConnectionException(
-          "Connection failed with status: " + response.status(), response.status());
+          failedStatusInWords(response.status(), response.body()), response.status());
     }
 
     if (response.status() == HTTP_NO_CONTENT) {
@@ -173,6 +259,14 @@ public class PollingTransport implements Transport {
     options.onBundle().accept(bundle);
   }
 
+  private static String failedStatusInWords(int status, String serverAnswer) {
+    String headline = "Connection failed with status: " + status;
+    if (!Retries.isRejectionStatus(status) || serverAnswer == null || serverAnswer.isBlank()) {
+      return headline;
+    }
+    return headline + " (" + serverAnswer.strip() + ")";
+  }
+
   private HttpResponse post(Duration timeout) {
     byte[] body =
         Transports.jsonBody(Transports.requestPayload(options, lastUpdateTimestamp.get(), sessionId));
@@ -181,23 +275,36 @@ public class PollingTransport implements Transport {
       // ConfigDirectorConnectionException and are left to propagate: all are worth retrying.
       return options.http().post(url, body, options.requestHeaders(), timeout);
     } catch (UnusableUrlException error) {
-      throw failFatally(
-          new ConfigDirectorConnectionException(
-              "Connection failed with an unusable URL '"
-                  + url
-                  + "': "
-                  + error.getMessage()
-                  + ". This is an unrecoverable error, retry attempts will be ignored.",
-              null,
-              error));
+      urlUnusable.set(true);
+      close();
+      throw new ConfigDirectorConnectionException(
+          "Connection failed with an unusable URL '"
+              + url
+              + "': "
+              + error.getMessage()
+              + ". This is an unrecoverable error, retry attempts will be ignored.",
+          null,
+          error);
     }
   }
 
-  // Returns rather than throws so a value-returning caller can `throw failFatally(...)` and the
-  // compiler can see that path terminate.
-  private ConfigDirectorConnectionException failFatally(ConfigDirectorConnectionException error) {
-    fatal.set(true);
-    close();
-    return error;
+  private sealed interface PollOutcome {
+
+    record Accepted() implements PollOutcome {}
+
+    record RejectionReportedInFull(
+        Duration waitBeforeTheNextPoll, ConfigDirectorConnectionException error)
+        implements PollOutcome {}
+
+    record RejectionLoggedAsAWarning(Duration waitBeforeTheNextPoll, String warning)
+        implements PollOutcome {}
+
+    record AnotherFailure(Duration waitBeforeTheNextPoll, ConfigDirectorConnectionException error)
+        implements PollOutcome {}
+
+    record AcceptedForAReplacedConnection() implements PollOutcome {}
+
+    record FailedForAReplacedConnection(ConfigDirectorConnectionException error)
+        implements PollOutcome {}
   }
 }

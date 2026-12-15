@@ -6,6 +6,8 @@ import static org.awaitility.Awaitility.await;
 
 import com.configdirector.internal.SdkIdentity;
 import com.configdirector.internal.evaluation.Config;
+import com.configdirector.testing.LogCapture;
+import com.configdirector.testing.ManualSleeper;
 import com.configdirector.testing.TestHttpServer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -14,10 +16,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -26,6 +30,7 @@ import org.slf4j.LoggerFactory;
 class PollingTransportTest {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(5);
+  private static final double RANDOM_FRACTION_OF_THE_SHORTEST_WAIT = 0;
   private static final String BUNDLE =
       "{\"timestamp\":\"t1\",\"configs\":{\"k\":{\"id\":\"c1\",\"key\":\"k\",\"type\":\"string\","
           + "\"target\":{\"defaultValue\":\"on\",\"rules\":[]}}}}";
@@ -86,6 +91,28 @@ class PollingTransportTest {
           }
           session.close();
         });
+  }
+
+  private static TestHttpServer serverAnsweringInOrder(
+      List<Consumer<TestHttpServer.Session>> answers) {
+    AtomicInteger polls = new AtomicInteger();
+    return start(
+        session -> {
+          int index = Math.min(polls.getAndIncrement(), answers.size() - 1);
+          answers.get(index).accept(session);
+        });
+  }
+
+  private static Consumer<TestHttpServer.Session> answerWithStatus(int status, String body) {
+    return session -> {
+      session.respond(status, "Content-Length: " + body.length(), "Connection: close");
+      session.send(body);
+      session.close();
+    };
+  }
+
+  private static void answerWithTheBundle(TestHttpServer.Session session) {
+    respondWith(session, BUNDLE);
   }
 
   private static TestHttpServer start(Consumer<TestHttpServer.Session> handler) {
@@ -197,23 +224,6 @@ class PollingTransportTest {
   class Failures {
 
     @Test
-    void a_4xx_is_unrecoverable_and_stops_the_transport() throws Exception {
-      try (TestHttpServer server = serverReturning(401, null)) {
-        transport = new PollingTransport(optionsFor(server.url("/"), Duration.ofMillis(50)));
-
-        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
-            .isThrownBy(() -> transport.connect(TIMEOUT))
-            .withMessageContaining("401")
-            .withMessageContaining("retry attempts will be ignored");
-
-        // Nothing keeps polling after an unrecoverable failure.
-        Thread.sleep(300);
-        assertThat(server.connectionCount()).isEqualTo(1);
-        assertThat(transport.isConnected()).isFalse();
-      }
-    }
-
-    @Test
     void a_5xx_is_transient_and_polling_carries_on() throws Exception {
       try (TestHttpServer server = serverReturning(503, null)) {
         transport = new PollingTransport(optionsFor(server.url("/"), Duration.ofMillis(50)));
@@ -270,6 +280,396 @@ class PollingTransportTest {
       assertThatExceptionOfType(ConfigDirectorConnectionException.class)
           .isThrownBy(() -> transport.connect(TIMEOUT))
           .withMessageContaining("Connection failed with error");
+    }
+  }
+
+  @Nested
+  @DisplayName("after a rejected poll")
+  class AfterARejectedPoll {
+
+    private static final Duration POLLING_INTERVAL = Duration.ofSeconds(10);
+    private static final String REJECTED_IN_FULL_AFTER_30_SECONDS =
+        "Connection failed with status: 401 (Unauthorized). The client will try again in 30"
+            + " seconds.";
+
+    private final ManualSleeper sleeper = new ManualSleeper();
+    private final LogCapture logs = new LogCapture(PollingTransportTest.class);
+
+    @BeforeEach
+    void captureLogs() {
+      logs.start();
+    }
+
+    @AfterEach
+    void stopCapturingLogs() {
+      logs.stop();
+    }
+
+    private PollingTransport transportFor(String baseUrl, Duration interval) {
+      PollingTransport created =
+          new PollingTransport(
+              optionsFor(baseUrl, interval)
+                  .withSleeperAndRandomFractions(
+                      sleeper, () -> RANDOM_FRACTION_OF_THE_SHORTEST_WAIT));
+      transport = created;
+      return created;
+    }
+
+    private PollingTransport transportFor(TestHttpServer server) {
+      return transportFor(server.url("/"), POLLING_INTERVAL);
+    }
+
+    private void connectExpectingAFailure(PollingTransport polling) {
+      assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+          .isThrownBy(() -> polling.connect(TIMEOUT));
+    }
+
+    private Consumer<TestHttpServer.Session> unauthorized() {
+      return answerWithStatus(401, "Unauthorized");
+    }
+
+    @Test
+    void names_the_status_the_servers_answer_and_the_next_wait_for_a_rejected_connect() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> polling.connect(TIMEOUT))
+            .withMessage(REJECTED_IN_FULL_AFTER_30_SECONDS);
+      }
+    }
+
+    @Test
+    void carries_the_status_on_the_error_of_a_rejected_connect() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> polling.connect(TIMEOUT))
+            .satisfies(error -> assertThat(error.status()).isEqualTo(401));
+      }
+    }
+
+    @Test
+    void leaves_a_blank_server_answer_out_of_the_error() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401, "   ")))) {
+        PollingTransport polling = transportFor(server);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> polling.connect(TIMEOUT))
+            .withMessage(
+                "Connection failed with status: 401. The client will try again in 30 seconds.");
+      }
+    }
+
+    @Test
+    void sends_no_poll_while_the_rejection_wait_lasts() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle))) {
+        PollingTransport polling = transportFor(server);
+
+        connectExpectingAFailure(polling);
+
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 1);
+      }
+    }
+
+    @Test
+    void waits_the_rejection_wait_when_it_is_longer_than_its_polling_interval() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+
+        connectExpectingAFailure(polling);
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(30));
+      }
+    }
+
+    @Test
+    void waits_its_polling_interval_when_that_is_longer_than_the_rejection_wait() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server.url("/"), Duration.ofMinutes(5));
+
+        connectExpectingAFailure(polling);
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofMinutes(5));
+      }
+    }
+
+    @Test
+    void polls_again_when_the_rejection_wait_is_over() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+
+        await().atMost(TIMEOUT).until(() -> server.connectionCount() == 2);
+      }
+    }
+
+    @Test
+    void delivers_the_config_bundle_of_the_poll_accepted_after_a_rejection() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+
+        await().atMost(TIMEOUT).until(() -> !snapshot(bundles).isEmpty());
+        assertThat(snapshot(bundles).get(0).configs()).containsKey("k");
+      }
+    }
+
+    @Test
+    void polls_on_its_interval_again_once_a_poll_is_accepted() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(30), POLLING_INTERVAL);
+      }
+    }
+
+    @Test
+    void waits_the_second_step_of_the_rejection_schedule_after_two_rejections_in_a_row() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1));
+      }
+    }
+
+    @Test
+    void starts_the_rejection_schedule_over_after_an_accepted_poll() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle, unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), POLLING_INTERVAL, Duration.ofSeconds(30));
+      }
+    }
+
+    @Test
+    void keeps_the_count_of_rejections_in_a_row_across_a_failure_that_is_not_a_rejection() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), answerWithStatus(503, ""), unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), POLLING_INTERVAL, Duration.ofMinutes(1));
+      }
+    }
+
+    @Test
+    void polls_on_its_interval_after_a_failure_that_is_not_a_rejection() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(503, "")))) {
+        PollingTransport polling = transportFor(server);
+
+        connectExpectingAFailure(polling);
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(POLLING_INTERVAL);
+      }
+    }
+
+    @Test
+    void sends_no_poll_after_it_is_closed_during_the_rejection_wait() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+        sleeper.awaitRequestedWaits(1);
+
+        polling.close();
+        sleeper.letTheNextWaitElapse();
+
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 1);
+        assertThat(polling.isConnected()).isFalse();
+      }
+    }
+
+    @Test
+    void sends_no_poll_after_it_is_closed_while_its_rejected_connect_is_in_flight()
+        throws Exception {
+      try (TestHttpServer.Queued server = TestHttpServer.startQueued()) {
+        PollingTransport polling = transportFor(server.url("/"), POLLING_INTERVAL);
+        AtomicReference<RuntimeException> connectFailure = new AtomicReference<>();
+        Thread connecting =
+            new Thread(
+                () -> {
+                  try {
+                    polling.connect(TIMEOUT);
+                  } catch (RuntimeException failure) {
+                    connectFailure.set(failure);
+                  }
+                },
+                "connecting");
+        connecting.start();
+
+        TestHttpServer.Session session = server.next();
+        polling.close();
+        unauthorized().accept(session);
+        connecting.join(TIMEOUT.toMillis());
+        sleeper.letTheNextWaitElapse();
+
+        assertThat(connectFailure.get()).isInstanceOf(ConfigDirectorConnectionException.class);
+
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 1);
+        assertThat(polling.isConnected()).isFalse();
+      }
+    }
+
+    @Test
+    void logs_an_error_when_a_poll_is_rejected_after_an_accepted_connect() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(PollingTransportTest::answerWithTheBundle, unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        polling.connect(TIMEOUT);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(logs.errors()).containsExactly("[PollingTransport] Error during polling");
+        assertThat(logs.causesOfErrors()).containsExactly(REJECTED_IN_FULL_AFTER_30_SECONDS);
+      }
+    }
+
+    @Test
+    void logs_one_warning_naming_the_next_wait_for_a_later_rejection_of_the_run() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(PollingTransportTest::answerWithTheBundle, unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        polling.connect(TIMEOUT);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(logs.warnings())
+            .containsExactly(
+                "[PollingTransport] Connection failed with status: 401 (Unauthorized) again. The"
+                    + " client will try again in 1 minute.");
+      }
+    }
+
+    @Test
+    void logs_no_error_for_a_later_rejection_of_the_run() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(PollingTransportTest::answerWithTheBundle, unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        polling.connect(TIMEOUT);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(logs.causesOfErrors()).containsExactly(REJECTED_IN_FULL_AFTER_30_SECONDS);
+      }
+    }
+
+    @Test
+    void logs_an_error_again_for_a_rejection_after_an_accepted_poll() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(unauthorized(), PollingTransportTest::answerWithTheBundle, unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(logs.causesOfErrors()).containsExactly(REJECTED_IN_FULL_AFTER_30_SECONDS);
+      }
+    }
+
+    @Test
+    void polls_at_once_when_connect_is_called_during_the_rejection_wait() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        connectExpectingAFailure(polling);
+
+        assertThat(server.connectionCount()).isEqualTo(2);
+      }
+    }
+
+    @Test
+    void reports_a_connect_rejected_during_the_rejection_wait_in_full() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> polling.connect(TIMEOUT))
+            .withMessage(
+                "Connection failed with status: 401 (Unauthorized). The client will try again in 1"
+                    + " minute.");
+      }
+    }
+
+    @Test
+    void leaves_one_scheduled_poll_after_connect_is_called_during_the_rejection_wait() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(unauthorized()))) {
+        PollingTransport polling = transportFor(server);
+        connectExpectingAFailure(polling);
+        sleeper.awaitRequestedWaits(1);
+        connectExpectingAFailure(polling);
+        sleeper.awaitRequestedWaits(2);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 3);
+      }
     }
   }
 

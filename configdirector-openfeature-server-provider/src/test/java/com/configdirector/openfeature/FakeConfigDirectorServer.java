@@ -65,6 +65,10 @@ final class FakeConfigDirectorServer implements AutoCloseable {
     rejectsTheSdkKey = true;
   }
 
+  void acceptTheSdkKey() {
+    rejectsTheSdkKey = false;
+  }
+
   int requestCount() {
     return requestCount.get();
   }

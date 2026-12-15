@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 class TransportsTest {
 
@@ -71,50 +70,6 @@ class TransportsTest {
       payload.put("lastUpdateTimestamp", "2026-01-01T00:00:00Z");
 
       assertThat(bodyOf(payload)).contains("\"lastUpdateTimestamp\":\"2026-01-01T00:00:00Z\"");
-    }
-  }
-
-  @Nested
-  @DisplayName("fatal statuses")
-  class FatalStatuses {
-
-    @ParameterizedTest
-    @ValueSource(ints = {400, 401, 403, 404, 499})
-    void a_4xx_is_unrecoverable(int status) {
-      assertThat(Transports.isFatalStatus(status)).isTrue();
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {200, 204, 301, 429, 500, 502, 503})
-    void anything_else_is_worth_retrying(int status) {
-      assertThat(Transports.isFatalStatus(status)).isFalse();
-    }
-
-    @Test
-    void an_absent_status_is_worth_retrying() {
-      assertThat(Transports.isFatalStatus(null)).isFalse();
-    }
-
-    @Test
-    void the_error_names_the_status_and_says_it_will_not_retry() {
-      ConfigDirectorConnectionException error = Transports.fatalStatusError(401, "Unauthorized");
-
-      assertThat(error.status()).isEqualTo(401);
-      assertThat(error.getMessage())
-          .contains("401")
-          .contains("Unauthorized")
-          .contains("retry attempts will be ignored");
-    }
-
-    @Test
-    void a_blank_detail_is_left_out() {
-      assertThat(Transports.fatalStatusError(403, "   ").getMessage()).doesNotContain("(");
-      assertThat(Transports.fatalStatusError(403, null).getMessage()).doesNotContain("(");
-    }
-
-    @Test
-    void an_unknown_status_still_reads_sensibly() {
-      assertThat(Transports.fatalStatusError(null, null).getMessage()).contains("unknown");
     }
   }
 

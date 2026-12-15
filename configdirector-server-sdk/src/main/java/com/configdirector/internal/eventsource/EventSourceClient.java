@@ -1,11 +1,11 @@
 package com.configdirector.internal.eventsource;
 
+import com.configdirector.internal.Sleeper;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -36,6 +36,7 @@ public final class EventSourceClient implements AutoCloseable {
   private final int maxLineChars;
   private final int maxEventChars;
   private final Logger logger;
+  private final Sleeper sleeper;
 
   private final StreamOpener opener;
 
@@ -73,6 +74,7 @@ public final class EventSourceClient implements AutoCloseable {
     this.maxLineChars = builder.maxLineChars;
     this.maxEventChars = builder.maxEventChars;
     this.logger = builder.logger;
+    this.sleeper = builder.sleeper;
 
     Map<String, String> merged = new LinkedHashMap<>();
     merged.put("Accept", "text/event-stream");
@@ -179,7 +181,7 @@ public final class EventSourceClient implements AutoCloseable {
         }
 
         setState(ReadyState.CONNECTING, signal);
-        if (signal.awaitFor(reconnectDelay(state))) {
+        if (signal.awaitFor(sleeper, reconnectDelay(state))) {
           return;
         }
       }
@@ -425,9 +427,9 @@ public final class EventSourceClient implements AutoCloseable {
     }
 
     // True if the signal was set before the timeout elapsed.
-    boolean awaitFor(Duration timeout) {
+    boolean awaitFor(Sleeper sleeper, Duration timeout) {
       try {
-        return latch.await(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        return sleeper.stopSignaledWithin(latch, timeout);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         return true;
@@ -447,6 +449,7 @@ public final class EventSourceClient implements AutoCloseable {
     private boolean followRedirects = true;
     private StreamOpener opener;
     private Logger logger = LoggerFactory.getLogger(EventSourceClient.class);
+    private Sleeper sleeper = Sleeper.REAL_TIME;
     private int maxLineChars = EventSourceParser.DEFAULT_MAX_LINE_CHARS;
     private int maxEventChars = EventSourceParser.DEFAULT_MAX_EVENT_CHARS;
 
@@ -515,6 +518,11 @@ public final class EventSourceClient implements AutoCloseable {
 
     public Builder logger(Logger logger) {
       this.logger = Objects.requireNonNull(logger, "logger");
+      return this;
+    }
+
+    public Builder sleeper(Sleeper sleeper) {
+      this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
       return this;
     }
 

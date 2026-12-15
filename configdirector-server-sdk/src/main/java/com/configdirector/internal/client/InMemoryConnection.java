@@ -9,7 +9,6 @@ import com.configdirector.internal.telemetry.TrackedEventRecordingTelemetryColle
 import com.configdirector.internal.transport.ConfigBundle;
 import com.configdirector.internal.transport.ConfigDirectorConnectionException;
 import com.configdirector.internal.transport.Transport;
-import com.configdirector.internal.transport.Transports;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -181,7 +180,7 @@ public final class InMemoryConnection {
       previous.settle(Outcome.ENDED);
     }
     switch (pickedUp) {
-      case FAILURE -> throw fatalError();
+      case FAILURE -> throw simulatedInitializationFailure();
       case HOLD -> awaitHeld(attempt, timeout);
       case NOTHING -> connectNow();
     }
@@ -207,7 +206,7 @@ public final class InMemoryConnection {
       attempt.awaitRelease();
     }
     if (attempt.outcome() == Outcome.FAILED) {
-      throw fatalError();
+      throw simulatedInitializationFailure();
     }
   }
 
@@ -229,9 +228,14 @@ public final class InMemoryConnection {
     }
   }
 
-  private ConfigDirectorConnectionException fatalError() {
+  private ConfigDirectorConnectionException simulatedInitializationFailure() {
     ConfigDirectorConnectionException error =
-        Transports.fatalStatusError(FAILED_STATUS, "the test client failed this initialization");
+        new ConfigDirectorConnectionException(
+            "Connection failed with status: "
+                + FAILED_STATUS
+                + " (the test client failed this initialization). This is an unrecoverable error,"
+                + " retry attempts will be ignored.",
+            FAILED_STATUS);
     logger.error("[InMemoryConnection] {}", error.getMessage());
     return error;
   }

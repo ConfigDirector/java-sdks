@@ -3,8 +3,11 @@ package com.configdirector.internal.transport;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.configdirector.internal.SdkIdentity;
+import com.configdirector.testing.LogCapture;
+import com.configdirector.testing.ManualSleeper;
 import com.configdirector.testing.TestHttpServer;
 import java.io.IOException;
 import java.time.Duration;
@@ -12,15 +15,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -29,6 +33,8 @@ import org.slf4j.LoggerFactory;
 class StreamingTransportTest {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(10);
+  private static final double RANDOM_FRACTION_OF_THE_SHORTEST_WAIT = 0;
+  private static final double RANDOM_FRACTION_OF_THE_LONGEST_WAIT = 1 - Math.ulp(1.0);
 
   // What the server promises: axum's KeepAlive::default() sends a comment every 15 seconds, so a
   // stream that has been silent for meaningfully longer than that is not idle, it is broken.
@@ -74,6 +80,38 @@ class StreamingTransportTest {
     } catch (IOException error) {
       throw new IllegalStateException(error);
     }
+  }
+
+  private static TestHttpServer serverAnsweringInOrder(
+      List<Consumer<TestHttpServer.Session>> answers) {
+    AtomicInteger streamRequests = new AtomicInteger();
+    return start(
+        session -> {
+          if (session.path().equals("/server/heartbeat/v1")) {
+            session.respond(204, "Content-Length: 0", "Connection: close");
+            session.close();
+            return;
+          }
+          int index = Math.min(streamRequests.getAndIncrement(), answers.size() - 1);
+          answers.get(index).accept(session);
+        });
+  }
+
+  private static Consumer<TestHttpServer.Session> answerWithStatus(int status) {
+    return session -> {
+      session.respond(status, "Content-Length: 0", "Connection: close");
+      session.close();
+    };
+  }
+
+  private static void openTheStream(TestHttpServer.Session session) {
+    session.respondStreaming();
+    session.send("data: " + BUNDLE + "\n\n");
+  }
+
+  private static void openTheStreamThenEndIt(TestHttpServer.Session session) {
+    openTheStream(session);
+    session.close();
   }
 
   private static String sessionIdOf(String body) {
@@ -206,28 +244,6 @@ class StreamingTransportTest {
   @Nested
   @DisplayName("failures")
   class Failures {
-
-    @Test
-    void a_4xx_is_unrecoverable_and_surfaces_from_connect() throws Exception {
-      try (TestHttpServer server =
-          start(
-              session -> {
-                session.respond(401, "Content-Length: 0", "Connection: close");
-                session.close();
-              })) {
-        transport = new StreamingTransport(optionsFor(server.url("/")));
-
-        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
-            .isThrownBy(() -> transport.connect(TIMEOUT))
-            .withMessageContaining("401")
-            .withMessageContaining("retry attempts will be ignored");
-
-        assertThat(transport.isConnected()).isFalse();
-        // Nothing retries after an unrecoverable status.
-        Thread.sleep(300);
-        assertThat(server.connectionCount()).isEqualTo(1);
-      }
-    }
 
     @Test
     void a_5xx_keeps_retrying_and_connect_returns_on_the_timeout() throws Exception {
@@ -460,71 +476,383 @@ class StreamingTransportTest {
     }
   }
 
+  abstract class TransportRetryingOnAManualSleeper {
+
+    final ManualSleeper sleeper = new ManualSleeper();
+    final LogCapture logs = new LogCapture(StreamingTransportTest.class);
+
+    double randomFraction = RANDOM_FRACTION_OF_THE_SHORTEST_WAIT;
+
+    @BeforeEach
+    void captureLogs() {
+      logs.start();
+    }
+
+    @AfterEach
+    void stopCapturingLogs() {
+      logs.stop();
+    }
+
+    StreamingTransport transportFor(TestHttpServer server) {
+      return transportFor(server.url("/"));
+    }
+
+    StreamingTransport transportFor(String baseUrl) {
+      StreamingTransport created =
+          new StreamingTransport(
+              optionsFor(baseUrl).withSleeperAndRandomFractions(sleeper, () -> randomFraction));
+      transport = created;
+      return created;
+    }
+  }
+
   @Nested
-  @DisplayName("reconnect backoff")
-  class Backoff {
+  @DisplayName("after a rejected connection")
+  class AfterARejectedConnection extends TransportRetryingOnAManualSleeper {
 
-    private static final int SAMPLES = 500;
-
-    // EventSourceClient replaces a delay outside this range with the server's own, which would
-    // quietly undo the backoff.
-    private static final Duration MIN_ACCEPTED = Duration.ofMillis(1);
-    private static final Duration MAX_ACCEPTED = Duration.ofHours(1);
-
-    private static List<Duration> sample(int attempt) {
-      List<Duration> delays = new ArrayList<>(SAMPLES);
-      for (int i = 0; i < SAMPLES; i++) {
-        delays.add(StreamingTransport.backoffDelay(attempt));
-      }
-      return delays;
+    private void connectExpectingARejection(StreamingTransport streaming) {
+      assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+          .isThrownBy(() -> streaming.connect(TIMEOUT));
     }
 
     @Test
-    void a_delay_falls_between_half_the_ceiling_and_the_ceiling() {
-      for (int attempt = 1; attempt <= 9; attempt++) {
-        Duration ceiling = Duration.ofSeconds(1L << attempt);
-        assertThat(sample(attempt))
-            .allSatisfy(
-                delay ->
-                    assertThat(delay)
-                        .isGreaterThanOrEqualTo(ceiling.dividedBy(2))
-                        .isLessThan(ceiling));
+    void throws_the_rejection_from_connect_without_waiting_for_its_timeout() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+
+        assertTimeoutPreemptively(
+            TIMEOUT,
+            () ->
+                assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+                    .isThrownBy(() -> streaming.connect(Duration.ofHours(1))));
       }
     }
 
     @Test
-    void the_ceiling_stops_growing_past_the_cap() {
-      Duration ceiling = Duration.ofSeconds(512);
-      assertThat(sample(50))
-          .allSatisfy(
-              delay ->
-                  assertThat(delay).isGreaterThanOrEqualTo(ceiling.dividedBy(2)).isLessThan(ceiling));
-    }
+    void connects_on_the_retry_once_the_rejection_wait_has_passed() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(answerWithStatus(401), StreamingTransportTest::openTheStream))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
 
-    // The point of the jitter: a fleet that lost the stream together must not come back together.
-    // Sampling cannot prove dispersion, so this asserts the two things lockstep would break,
-    // that the delays take many different values, and that they spread across the whole window.
-    @Test
-    void delays_spread_across_the_window_rather_than_landing_together() {
-      for (int attempt : new int[] {1, 9}) {
-        List<Duration> delays = sample(attempt);
-        Duration ceiling = Duration.ofSeconds(1L << attempt);
-        Duration window = ceiling.dividedBy(2);
+        sleeper.letTheNextWaitElapse();
 
-        assertThat(Set.copyOf(delays)).hasSizeGreaterThan(SAMPLES / 4);
-        Duration lowest = delays.stream().min(Duration::compareTo).orElseThrow();
-        Duration highest = delays.stream().max(Duration::compareTo).orElseThrow();
-        assertThat(highest.minus(lowest)).isGreaterThan(window.dividedBy(2));
+        await().atMost(TIMEOUT).until(() -> !snapshot(bundles).isEmpty());
+        assertThat(streaming.isConnected()).isTrue();
       }
     }
 
     @Test
-    void every_delay_stays_within_the_range_the_event_source_accepts() {
-      for (int attempt : new int[] {1, 5, 9, 50}) {
-        assertThat(sample(attempt))
-            .allSatisfy(
-                delay ->
-                    assertThat(delay).isBetween(MIN_ACCEPTED, MAX_ACCEPTED));
+    void sends_no_retry_until_the_rejection_wait_has_passed() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(answerWithStatus(401), StreamingTransportTest::openTheStream))) {
+        StreamingTransport streaming = transportFor(server);
+
+        connectExpectingARejection(streaming);
+
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 1);
+      }
+    }
+
+    @Test
+    void waits_the_shortest_wait_of_the_first_step() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+
+        connectExpectingARejection(streaming);
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(30));
+      }
+    }
+
+    @Test
+    void waits_the_longest_wait_of_the_first_step_when_the_spread_lands_there() {
+      randomFraction = RANDOM_FRACTION_OF_THE_LONGEST_WAIT;
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+
+        connectExpectingARejection(streaming);
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofMillis(59_999));
+      }
+    }
+
+    @Test
+    void waits_the_second_step_after_a_second_rejection_in_a_row() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1));
+      }
+    }
+
+    @Test
+    void names_the_status_and_the_next_wait_in_the_error() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> streaming.connect(TIMEOUT))
+            .withMessage("Connection failed with status: 401. The client will try again in 30 seconds.")
+            .satisfies(error -> assertThat(error.status()).isEqualTo(401));
+      }
+    }
+
+    @Test
+    void logs_one_error_for_a_run_of_rejections() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(logs.errors())
+            .containsExactly(
+                "[StreamingTransport] Connection failed with status: 401. The client will try again"
+                    + " in 30 seconds.");
+      }
+    }
+
+    @Test
+    void logs_one_warning_naming_the_status_and_the_next_wait_for_a_later_rejection_of_the_run() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(logs.warnings())
+            .containsExactly(
+                "[StreamingTransport] Connection failed with status: 401 again. The client will try"
+                    + " again in 1 minute.");
+      }
+    }
+
+    @Test
+    void logs_an_error_again_for_a_rejection_that_follows_a_connection() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(
+                  answerWithStatus(401),
+                  StreamingTransportTest::openTheStreamThenEndIt,
+                  answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(logs.errors())
+            .containsExactly(
+                "[StreamingTransport] Connection failed with status: 401. The client will try again"
+                    + " in 30 seconds.",
+                "[StreamingTransport] Connection failed with status: 401. The client will try again"
+                    + " in 30 seconds.");
+      }
+    }
+
+    @Test
+    void starts_at_the_first_step_again_for_a_rejection_that_follows_a_connection() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(
+                  answerWithStatus(401),
+                  StreamingTransportTest::openTheStreamThenEndIt,
+                  answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ofSeconds(30));
+      }
+    }
+
+    @Test
+    void sends_a_request_at_once_when_connect_is_called_during_the_wait() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        connectExpectingARejection(streaming);
+
+        assertThat(server.connectionCount()).isEqualTo(2);
+      }
+    }
+
+    @Test
+    void reports_in_full_a_rejected_connect_that_was_called_during_the_wait() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> streaming.connect(TIMEOUT))
+            .withMessage("Connection failed with status: 401. The client will try again in 1 minute.");
+      }
+    }
+
+    @Test
+    void counts_a_rejected_connect_called_during_the_wait_as_the_next_rejection_of_the_run() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+
+        connectExpectingARejection(streaming);
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1));
+      }
+    }
+
+    @Test
+    void sends_no_further_request_once_it_is_closed_during_the_wait() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(answerWithStatus(401), StreamingTransportTest::openTheStream))) {
+        StreamingTransport streaming = transportFor(server);
+        connectExpectingARejection(streaming);
+        sleeper.awaitRequestedWaits(1);
+
+        streaming.close();
+        sleeper.letTheNextWaitElapse();
+
+        await()
+            .during(Duration.ofMillis(300))
+            .atMost(TIMEOUT)
+            .until(() -> server.connectionCount() == 1);
+      }
+    }
+
+    @Test
+    void logs_in_full_a_rejected_connect_whose_answer_arrives_after_the_connect_timeout()
+        throws Exception {
+      try (TestHttpServer.Queued server = TestHttpServer.startQueued()) {
+        StreamingTransport streaming =
+            new StreamingTransport(
+                optionsFor(server.url("/"))
+                    .withSleeperAndRandomFractions(sleeper, () -> randomFraction));
+        transport = streaming;
+        streaming.connect(Duration.ofMillis(300));
+
+        TestHttpServer.Session session = server.next();
+        session.respond(401, "Content-Length: 0", "Connection: close");
+        session.close();
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(logs.errors())
+            .containsExactly(
+                "[StreamingTransport] Connection failed with status: 401. The client will try again"
+                    + " in 30 seconds.");
+      }
+    }
+  }
+
+  @Nested
+  @DisplayName("after a failure that is not a rejection")
+  class AfterAnotherFailure extends TransportRetryingOnAManualSleeper {
+
+    @Test
+    void waits_the_shortest_wait_of_the_first_step_after_a_network_failure() throws IOException {
+      String unreachableUrl;
+      try (TestHttpServer closed = TestHttpServer.start(TestHttpServer.Session::close)) {
+        unreachableUrl = closed.url("/");
+      }
+      transportFor(unreachableUrl).connect(Duration.ofMillis(300));
+
+      sleeper.awaitRequestedWaits(1);
+
+      assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void waits_the_shortest_wait_of_the_first_step_after_a_503() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(503)))) {
+        transportFor(server).connect(Duration.ofMillis(300));
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(1));
+      }
+    }
+
+    @Test
+    void waits_the_longest_wait_of_the_first_step_after_a_503_when_the_spread_lands_there() {
+      randomFraction = RANDOM_FRACTION_OF_THE_LONGEST_WAIT;
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(503)))) {
+        transportFor(server).connect(Duration.ofMillis(300));
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofMillis(1_999));
+      }
+    }
+
+    @Test
+    void waits_the_second_step_after_a_second_failure_in_a_row() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(503)))) {
+        transportFor(server).connect(Duration.ofMillis(300));
+
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(2);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(1), Duration.ofSeconds(2));
+      }
+    }
+
+    @Test
+    void waits_the_reconnect_schedule_after_a_429() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(429)))) {
+        transportFor(server).connect(Duration.ofMillis(300));
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(sleeper.requestedWaits()).containsExactly(Duration.ofSeconds(1));
+      }
+    }
+
+    @Test
+    void logs_no_error_after_a_503() {
+      try (TestHttpServer server = serverAnsweringInOrder(List.of(answerWithStatus(503)))) {
+        transportFor(server).connect(Duration.ofMillis(300));
+
+        sleeper.awaitRequestedWaits(1);
+        assertThat(logs.errors()).isEmpty();
+      }
+    }
+
+    @Test
+    void leaves_two_rejections_with_a_503_between_them_two_rejections_in_a_row() {
+      try (TestHttpServer server =
+          serverAnsweringInOrder(
+              List.of(answerWithStatus(401), answerWithStatus(503), answerWithStatus(401)))) {
+        StreamingTransport streaming = transportFor(server);
+        assertThatExceptionOfType(ConfigDirectorConnectionException.class)
+            .isThrownBy(() -> streaming.connect(TIMEOUT));
+
+        sleeper.letTheNextWaitElapse();
+        sleeper.letTheNextWaitElapse();
+
+        sleeper.awaitRequestedWaits(3);
+        assertThat(sleeper.requestedWaits())
+            .containsExactly(Duration.ofSeconds(30), Duration.ofSeconds(2), Duration.ofMinutes(1));
       }
     }
   }

@@ -2,13 +2,16 @@ package com.configdirector.internal.telemetry;
 
 import com.configdirector.ConfigEvaluation;
 import com.configdirector.ConfigType;
+import com.configdirector.internal.transport.Retries;
+import com.configdirector.internal.transport.Retries.RejectedTelemetryReport;
+import com.configdirector.internal.transport.Retries.TelemetryPause;
 import java.time.Duration;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.DoubleSupplier;
 import org.slf4j.Logger;
 
 // Collects what the client evaluated and reports it on an interval.
@@ -24,6 +27,24 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
   // distinct contexts they were evaluated against by a wide margin, so they get the larger share.
   private static final double EVALUATION_SHARE = 0.7;
 
+  private enum CollectionState {
+    COLLECTING(true, true, false),
+    PAUSED_AFTER_A_REJECTED_REPORT(false, false, false),
+    ENDED_BY_AN_UNUSABLE_URL(false, false, true),
+    CLOSED(false, true, true);
+
+    private final boolean collectsTelemetry;
+    private final boolean reportsWhenFlushed;
+    private final boolean keepsInvalidKindsForGood;
+
+    CollectionState(
+        boolean collectsTelemetry, boolean reportsWhenFlushed, boolean keepsInvalidKindsForGood) {
+      this.collectsTelemetry = collectsTelemetry;
+      this.reportsWhenFlushed = reportsWhenFlushed;
+      this.keepsInvalidKindsForGood = keepsInvalidKindsForGood;
+    }
+  }
+
   private final Logger logger;
   private final EventReporter reporter;
   private final EventQueue events;
@@ -34,14 +55,17 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
   private final TrackedEventQueue trackedEvents = new TrackedEventQueue();
   private final Duration flushInterval;
   private final ScheduledExecutorService scheduler;
+  private final DoubleSupplier randomFractions;
 
   // Held for the whole of a flush, so a report triggered by close() cannot overtake one the
   // interval already started.
   private final Object flushLock = new Object();
-  private final AtomicBoolean collecting = new AtomicBoolean(true);
-  private final AtomicBoolean closed = new AtomicBoolean();
 
-  private volatile ScheduledFuture<?> pendingFlush;
+  private final Object stateLock = new Object();
+
+  private volatile CollectionState state = CollectionState.COLLECTING;
+  private int rejectedReportsInARow;
+  private ScheduledFuture<?> flushLoopTask;
 
   public ScheduledTelemetryCollector(TelemetryCollectorOptions options) {
     this(
@@ -56,22 +80,36 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
   }
 
   ScheduledTelemetryCollector(TelemetryCollectorOptions options, EventReporter reporter) {
-    this.logger = options.logger();
-    this.reporter = reporter;
-    this.flushInterval = options.flushInterval();
-
-    int evaluationLimit = (int) Math.round(options.eventQueueLimit() * EVALUATION_SHARE);
-    this.events = new EventQueue(evaluationLimit);
-    this.contexts = new ContextRegistry(options.eventQueueLimit() - evaluationLimit);
-
-    this.scheduler =
+    this(
+        options,
+        reporter,
         Executors.newSingleThreadScheduledExecutor(
             runnable -> {
               Thread thread = new Thread(runnable, "configdirector-telemetry");
               thread.setDaemon(true);
               return thread;
-            });
-    schedule(options.initialFlushDelay());
+            }),
+        Retries.RANDOM_FRACTIONS);
+  }
+
+  ScheduledTelemetryCollector(
+      TelemetryCollectorOptions options,
+      EventReporter reporter,
+      ScheduledExecutorService scheduler,
+      DoubleSupplier randomFractions) {
+    this.logger = options.logger();
+    this.reporter = reporter;
+    this.flushInterval = options.flushInterval();
+    this.scheduler = scheduler;
+    this.randomFractions = randomFractions;
+
+    int evaluationLimit = (int) Math.round(options.eventQueueLimit() * EVALUATION_SHARE);
+    this.events = new EventQueue(evaluationLimit);
+    this.contexts = new ContextRegistry(options.eventQueueLimit() - evaluationLimit);
+
+    synchronized (stateLock) {
+      scheduleFlushAfter(options.initialFlushDelay());
+    }
   }
 
   @Override
@@ -81,7 +119,7 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
       ConfigType type,
       String ruleId,
       String shareId) {
-    if (!collecting.get()) {
+    if (!state.collectsTelemetry) {
       return;
     }
 
@@ -109,12 +147,14 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
 
   @Override
   public InvalidContextRecording recordInvalidContext(String kindSample) {
-    return (collecting.get() ? invalidContexts : invalidContextsAfterStopping).record(kindSample);
+    InvalidContextSubmissions submissions =
+        state.keepsInvalidKindsForGood ? invalidContextsAfterStopping : invalidContexts;
+    return submissions.record(kindSample);
   }
 
   @Override
   public void recordTrackedEvent(TrackedEventAdmission admission) {
-    if (!collecting.get()) {
+    if (!state.collectsTelemetry) {
       return;
     }
 
@@ -125,37 +165,92 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
     }
   }
 
-  // Reports everything collected so far without waiting for the next interval, blocking until the
-  // request completes. Nothing is sent when there is nothing to report.
   public void flush() {
-    ReporterResponse response;
     synchronized (flushLock) {
-      EventQueue.Snapshot evaluations = events.takeSnapshot();
-      ContextRegistry.Snapshot captured = contexts.takeSnapshot();
-      EventReport report =
-          new EventReport(
-              AggregatedEvent.aggregate(compacted(evaluations)),
-              evaluations.droppedCount(),
-              captured.contexts(),
-              captured.droppedCount(),
-              invalidContexts.takeSnapshot(),
-              trackedEvents.takeBatch());
-      if (report.isEmpty()) {
+      if (!state.reportsWhenFlushed) {
         return;
       }
-
-      try {
-        response = reporter.report(report);
-      } catch (RuntimeException error) {
-        // A failed report must not take the flush thread down with it.
-        logger.warn("[TelemetryCollector] Error reporting telemetry data", error);
-        return;
+      TelemetryReportOutcome answer = outcomeOfReporting(takeHeldTelemetry());
+      synchronized (stateLock) {
+        FlushOutcome outcome = FlushOutcome.of(answer, state == CollectionState.CLOSED);
+        if (outcome instanceof TelemetryReportOutcome.Accepted) {
+          rejectedReportsInARow = 0;
+          scheduleFlushAfter(flushInterval);
+        } else if (outcome instanceof TelemetryReportOutcome.NothingToReport
+            || outcome instanceof TelemetryReportOutcome.AnotherFailure) {
+          scheduleFlushAfter(flushInterval);
+        } else if (outcome instanceof TelemetryReportOutcome.Rejected rejected) {
+          pauseAfterARejectedReport(rejected.status());
+        } else if (outcome instanceof TelemetryReportOutcome.UrlUnusable) {
+          endCollecting();
+        } else if (outcome instanceof FlushOutcome.RejectedAfterClose rejected) {
+          logger.warn(
+              "[TelemetryCollector] A telemetry report was rejected with status {}.",
+              rejected.status());
+        } else if (outcome instanceof FlushOutcome.AnsweredAfterClose) {
+          return;
+        }
       }
     }
+  }
 
-    if (response.fatal()) {
-      stopCollecting();
+  private EventReport takeHeldTelemetry() {
+    EventQueue.Snapshot evaluations = events.takeSnapshot();
+    ContextRegistry.Snapshot captured = contexts.takeSnapshot();
+    return new EventReport(
+        AggregatedEvent.aggregate(compacted(evaluations)),
+        evaluations.droppedCount(),
+        captured.contexts(),
+        captured.droppedCount(),
+        invalidContexts.takeSnapshot(),
+        trackedEvents.takeBatch());
+  }
+
+  private TelemetryReportOutcome outcomeOfReporting(EventReport report) {
+    if (report.isEmpty()) {
+      return new TelemetryReportOutcome.NothingToReport();
     }
+    try {
+      return reporter.report(report);
+    } catch (RuntimeException error) {
+      // A failed report must not take the flush thread down with it.
+      logger.warn("[TelemetryCollector] Error reporting telemetry data", error);
+      return new TelemetryReportOutcome.AnotherFailure();
+    }
+  }
+
+  private void pauseAfterARejectedReport(int status) {
+    TelemetryPause pause =
+        Retries.telemetryPauseAfterARejectedReport(
+            new RejectedTelemetryReport(rejectedReportsInARow, randomFractions.getAsDouble()));
+    rejectedReportsInARow = pause.rejectedReportsInARow();
+    state = CollectionState.PAUSED_AFTER_A_REJECTED_REPORT;
+    discardHeldTelemetry();
+    logger.warn(
+        "[TelemetryCollector] A telemetry report was rejected with status {}. Telemetry is paused "
+            + "for {}.",
+        status,
+        Retries.waitInWords(pause.length()));
+    scheduleOnTheFlushLoop(this::collectAgainAfterThePause, pause.length());
+  }
+
+  private void collectAgainAfterThePause() {
+    synchronized (stateLock) {
+      if (state != CollectionState.PAUSED_AFTER_A_REJECTED_REPORT) {
+        return;
+      }
+      state = CollectionState.COLLECTING;
+      discardHeldTelemetry();
+      scheduleFlushAfter(flushInterval);
+    }
+  }
+
+  private void endCollecting() {
+    state = CollectionState.ENDED_BY_AN_UNUSABLE_URL;
+    discardHeldTelemetry();
+    logger.warn(
+        "[TelemetryCollector] Received a fatal error while reporting telemetry. No longer "
+            + "collecting events.");
   }
 
   // Reports whatever is left and stops collecting. Safe to call more than once.
@@ -164,25 +259,22 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
     close(SHUTDOWN_TIMEOUT);
   }
 
-  // The same, on a budget: waiting for a report already in flight and sending the last one both
-  // come out of `timeout`, rather than each having a timeout of its own for the caller to pay.
   // The same, waiting no longer than `timeout` for the last report. That report is best effort:
   // a caller with no time to spare abandons it, on a daemon thread that will not hold the
   // process open.
   @Override
   public void close(Duration timeout) {
-    if (!closed.compareAndSet(false, true)) {
-      return;
-    }
-    boolean wasCollecting = collecting.getAndSet(false);
-
-    ScheduledFuture<?> pending = pendingFlush;
-    if (pending != null) {
-      // Not an interrupt: a report already in flight is left to finish.
-      pending.cancel(false);
+    CollectionState before;
+    synchronized (stateLock) {
+      before = state;
+      if (before == CollectionState.CLOSED) {
+        return;
+      }
+      state = CollectionState.CLOSED;
+      cancelTheFlushLoopTask();
     }
     // On the scheduler rather than inline, so the await below is the only wait close() does.
-    if (wasCollecting) {
+    if (before.collectsTelemetry) {
       submitFinalReport();
     }
     scheduler.shutdown();
@@ -191,10 +283,10 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
     }
-    clearWhatWasCollected();
+    discardHeldTelemetry();
   }
 
-  private void clearWhatWasCollected() {
+  private void discardHeldTelemetry() {
     events.clear();
     contexts.clear();
     invalidContexts.clear();
@@ -217,34 +309,39 @@ public final class ScheduledTelemetryCollector implements TelemetryCollector {
         snapshot.droppedCount());
   }
 
-  private void schedule(Duration delay) {
+  private void scheduleFlushAfter(Duration delay) {
+    scheduleOnTheFlushLoop(this::flushOnTheInterval, delay);
+  }
+
+  private void scheduleOnTheFlushLoop(Runnable task, Duration delay) {
+    cancelTheFlushLoopTask();
     try {
-      pendingFlush =
-          scheduler.schedule(this::flushAndReschedule, delay.toMillis(), TimeUnit.MILLISECONDS);
+      flushLoopTask = scheduler.schedule(task, delay.toMillis(), TimeUnit.MILLISECONDS);
     } catch (RejectedExecutionException closing) {
       // close() got there first; whatever is left is reported by close() itself.
     }
   }
 
-  private void flushAndReschedule() {
+  private void cancelTheFlushLoopTask() {
+    ScheduledFuture<?> pending = flushLoopTask;
+    if (pending != null) {
+      // Not an interrupt: a report already in flight is left to finish.
+      pending.cancel(false);
+    }
+    flushLoopTask = null;
+  }
+
+  private void flushOnTheInterval() {
     try {
       flush();
     } catch (RuntimeException error) {
       // A scheduled task that throws is never run again, which would end telemetry silently.
       logger.warn("[TelemetryCollector] The telemetry flush failed unexpectedly", error);
+      synchronized (stateLock) {
+        if (state.collectsTelemetry) {
+          scheduleFlushAfter(flushInterval);
+        }
+      }
     }
-    if (collecting.get()) {
-      schedule(flushInterval);
-    }
-  }
-
-  private void stopCollecting() {
-    if (!collecting.compareAndSet(true, false)) {
-      return;
-    }
-    clearWhatWasCollected();
-    logger.warn(
-        "[TelemetryCollector] Received a fatal error while reporting telemetry. No longer "
-            + "collecting events.");
   }
 }

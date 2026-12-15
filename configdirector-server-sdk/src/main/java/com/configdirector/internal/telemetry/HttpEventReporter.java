@@ -8,6 +8,7 @@ import com.configdirector.internal.telemetry.TelemetryReportSizeLimit.TelemetryR
 import com.configdirector.internal.transport.ConfigDirectorConnectionException;
 import com.configdirector.internal.transport.HttpClient;
 import com.configdirector.internal.transport.HttpResponse;
+import com.configdirector.internal.transport.Retries;
 import com.configdirector.internal.transport.Transports;
 import com.configdirector.internal.transport.UnusableUrlException;
 import java.nio.charset.StandardCharsets;
@@ -34,8 +35,6 @@ public final class HttpEventReporter implements EventReporter {
   private final Logger logger;
   private final HttpClient http;
   private final Duration timeout;
-
-  private volatile boolean sendRequests = true;
 
   public HttpEventReporter(
       String serverSdkKey,
@@ -65,19 +64,12 @@ public final class HttpEventReporter implements EventReporter {
   }
 
   @Override
-  public ReporterResponse report(EventReport report) {
-    if (!sendRequests) {
-      return ReporterResponse.FATAL;
-    }
+  public TelemetryReportOutcome report(EventReport report) {
     if (report.isEmpty()) {
-      return ReporterResponse.SUCCEEDED;
+      return new TelemetryReportOutcome.NothingToReport();
     }
 
-    ReporterResponse response = send(boundedBodyOf(report).getBytes(StandardCharsets.UTF_8));
-    if (response.fatal()) {
-      sendRequests = false;
-    }
-    return response;
+    return send(boundedBodyOf(report).getBytes(StandardCharsets.UTF_8));
   }
 
   private String boundedBodyOf(EventReport report) {
@@ -160,11 +152,11 @@ public final class HttpEventReporter implements EventReporter {
     }
   }
 
-  private static boolean endsTelemetry(int status) {
-    return Transports.isFatalStatus(status) && status != REPORT_TOO_LARGE_STATUS;
+  private static boolean isRejectedReportStatus(int status) {
+    return Retries.isRejectionStatus(status) && status != REPORT_TOO_LARGE_STATUS;
   }
 
-  private ReporterResponse send(byte[] body) {
+  private TelemetryReportOutcome send(byte[] body) {
     HttpResponse response;
     try {
       response = http.post(url, body, Transports.requestHeaders(identity), timeout);
@@ -173,28 +165,24 @@ public final class HttpEventReporter implements EventReporter {
           "[EventReporter] The telemetry URL '{}' is unusable: {}. No more telemetry data will be sent.",
           url,
           unusable.getMessage());
-      return ReporterResponse.FATAL;
+      return new TelemetryReportOutcome.UrlUnusable();
     } catch (ConfigDirectorConnectionException error) {
       logger.warn("[EventReporter] Error attempting to send telemetry data", error);
-      return ReporterResponse.FAILED;
+      return new TelemetryReportOutcome.AnotherFailure();
     }
 
-    if (endsTelemetry(response.status())) {
-      logger.warn(
-          "[EventReporter] Received a fatal status response ({}) from the telemetry endpoint. "
-              + "No more telemetry data will be sent.",
-          response.status());
-      return ReporterResponse.FATAL;
+    if (isRejectedReportStatus(response.status())) {
+      return new TelemetryReportOutcome.Rejected(response.status());
     }
     if (response.ok()) {
       logger.debug("[EventReporter] Telemetry report successfully sent.");
-      return ReporterResponse.SUCCEEDED;
+      return new TelemetryReportOutcome.Accepted();
     }
 
     logger.warn(
         "[EventReporter] The telemetry endpoint responded with status {}. The events in this "
             + "report were discarded.",
         response.status());
-    return ReporterResponse.FAILED;
+    return new TelemetryReportOutcome.AnotherFailure();
   }
 }

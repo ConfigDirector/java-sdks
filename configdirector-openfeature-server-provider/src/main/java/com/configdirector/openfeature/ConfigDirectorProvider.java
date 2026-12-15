@@ -73,11 +73,12 @@ import java.util.function.Consumer;
  *
  * <p>If no config arrives within the connection timeout, or ConfigDirector rejects the server SDK
  * key, initialization fails with OpenFeature's {@link ProviderNotReadyError}: {@code
- * setProviderAndWait} throws it, and OpenFeature reports the {@code ERROR} state. Evaluations
- * return their in-code default values with the error code {@code PROVIDER_NOT_READY} until config
- * arrives. After a timeout the provider keeps connecting, and reports {@code READY} once config
- * arrives. To start without waiting for ConfigDirector, call {@code setProvider} instead, or catch
- * the exception:
+ * setProviderAndWait} throws it, and OpenFeature reports the {@code ERROR} state. A rejection
+ * fails it without waiting for the timeout. Evaluations return their in-code default values with
+ * the error code {@code PROVIDER_NOT_READY} until config arrives. The provider keeps connecting
+ * either way, after a rejection first within a minute, then at growing waits of up to an hour, and
+ * reports {@code READY} once config arrives. To start without waiting for ConfigDirector, call
+ * {@code setProvider} instead, or catch the exception:
  *
  * <pre>{@code
  * try {
@@ -177,7 +178,11 @@ public final class ConfigDirectorProvider extends EventProvider {
 
   ConfigDirectorProvider(
       String serverSdkKey, Consumer<ClientOptions> configure, Executor readinessCheckExecutor) {
-    this.client = ClientFactory.create(serverSdkKey, configure, IDENTITY);
+    this(ClientFactory.create(serverSdkKey, configure, IDENTITY), readinessCheckExecutor);
+  }
+
+  ConfigDirectorProvider(ConfigDirectorClient client, Executor readinessCheckExecutor) {
+    this.client = client;
     this.readinessCheckExecutor = readinessCheckExecutor;
     this.client.onConfigsUpdated(
         event ->

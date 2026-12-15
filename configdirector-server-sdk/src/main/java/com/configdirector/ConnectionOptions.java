@@ -13,7 +13,7 @@ import java.util.Objects;
  * How the client connects to ConfigDirector.
  *
  * <p>{@code timeout} applies to initialization. While streaming, initialization may still succeed
- * after it elapses as long as nothing unrecoverable happened; without streaming, a timed-out
+ * after it elapses, because the client keeps retrying; without streaming, a timed-out
  * initialization is not retried. {@code url} is only needed when routing through a proxy.
  *
  * <p>The timeout and URL are checked when the settings are built, so an unusable one is reported

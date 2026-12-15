@@ -14,6 +14,7 @@ import com.configdirector.EvaluationReason;
 import com.configdirector.TrackOptions;
 import com.configdirector.internal.SdkIdentity;
 import com.configdirector.internal.transport.HttpClient;
+import com.configdirector.testing.LogCapture;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -484,13 +485,13 @@ class ScheduledTelemetryCollectorTest {
   }
 
   @Nested
-  @DisplayName("a fatal response")
-  class FatalErrors {
+  @DisplayName("a telemetry URL that cannot be used")
+  class UnusableUrl {
 
     @Test
     void stops_collection_for_good() {
       ScheduledTelemetryCollector collector = collector();
-      reporter.respondWith(ReporterResponse.FATAL);
+      reporter.answerInOrder(new TelemetryReportOutcome.UrlUnusable());
       record(collector, "a");
       collector.flush();
 
@@ -504,9 +505,9 @@ class ScheduledTelemetryCollectorTest {
     void discards_what_was_already_collected() {
       ScheduledTelemetryCollector collector = collector();
       record(collector, "a");
-      reporter.respondWith(ReporterResponse.FATAL);
+      reporter.answerInOrder(new TelemetryReportOutcome.UrlUnusable());
       collector.flush();
-      reporter.respondWith(ReporterResponse.SUCCEEDED);
+      reporter.answerInOrder(new TelemetryReportOutcome.Accepted());
 
       collector.close();
 
@@ -514,34 +515,8 @@ class ScheduledTelemetryCollectorTest {
     }
 
     @Test
-    void a_failure_worth_retrying_leaves_collection_running() {
-      ScheduledTelemetryCollector collector = collector();
-      reporter.respondWith(ReporterResponse.FAILED);
-      record(collector, "a");
-      collector.flush();
-
-      record(collector, "b");
-      collector.flush();
-
-      assertThat(reporter.reportCount()).isEqualTo(2);
-    }
-
-    @Test
-    void a_reporter_that_raises_does_not_stop_collection() {
-      ScheduledTelemetryCollector collector = collector();
-      reporter.throwOnReport(new IllegalStateException("boom"));
-      record(collector, "a");
-      collector.flush();
-
-      record(collector, "b");
-      collector.flush();
-
-      assertThat(reporter.reportCount()).isEqualTo(2);
-    }
-
-    @Test
-    void the_flush_schedule_stops_itself_after_a_fatal_response() {
-      reporter.respondWith(ReporterResponse.FATAL);
+    void the_flush_schedule_stops_itself() {
+      reporter.answerInOrder(new TelemetryReportOutcome.UrlUnusable());
       collector =
           new ScheduledTelemetryCollector(
               new TelemetryCollectorOptions(
@@ -563,6 +538,470 @@ class ScheduledTelemetryCollectorTest {
           .during(Duration.ofMillis(300))
           .atMost(Duration.ofSeconds(2))
           .until(() -> reporter.reportCount() == 1);
+    }
+  }
+
+  @Nested
+  @DisplayName("a report that fails another way")
+  class AnotherFailure {
+
+    @Test
+    void leaves_collection_running() {
+      ScheduledTelemetryCollector collector = collector();
+      reporter.answerInOrder(new TelemetryReportOutcome.AnotherFailure());
+      record(collector, "a");
+      collector.flush();
+
+      record(collector, "b");
+      collector.flush();
+
+      assertThat(reporter.reportCount()).isEqualTo(2);
+    }
+
+    @Test
+    void a_reporter_that_raises_does_not_stop_collection() {
+      ScheduledTelemetryCollector collector = collector();
+      reporter.throwOnReport(new IllegalStateException("boom"));
+      record(collector, "a");
+      collector.flush();
+
+      record(collector, "b");
+      collector.flush();
+
+      assertThat(reporter.reportCount()).isEqualTo(2);
+    }
+  }
+
+  @Nested
+  @DisplayName("after a rejected report")
+  class AfterARejectedReport {
+
+    private static final double RANDOM_FRACTION_OF_THE_SHORTEST_PAUSE = 0;
+    private static final double RANDOM_FRACTION_OF_THE_LONGEST_PAUSE = 1 - Math.ulp(1.0);
+    private static final Duration INITIAL_FLUSH_DELAY = Duration.ofMillis(100);
+    private static final Duration FLUSH_INTERVAL = Duration.ofSeconds(1);
+    private static final Duration SHORTEST_FIRST_PAUSE = Duration.ofSeconds(30);
+    private static final Duration SHORTEST_SECOND_PAUSE = Duration.ofMinutes(1);
+    private static final Duration LONGEST_FIRST_PAUSE = Duration.ofMillis(59_999);
+    private static final Duration ONE_MILLISECOND = Duration.ofMillis(1);
+    private static final TelemetryReportOutcome REJECTED =
+        new TelemetryReportOutcome.Rejected(401);
+    private static final TelemetryReportOutcome ACCEPTED = new TelemetryReportOutcome.Accepted();
+    private static final TelemetryReportOutcome ANOTHER_FAILURE =
+        new TelemetryReportOutcome.AnotherFailure();
+    private static final String PAUSE_WARNING_OF_30_SECONDS =
+        "[TelemetryCollector] A telemetry report was rejected with status 401. Telemetry is paused"
+            + " for 30 seconds.";
+    private static final String PAUSE_WARNING_OF_1_MINUTE =
+        "[TelemetryCollector] A telemetry report was rejected with status 401. Telemetry is paused"
+            + " for 1 minute.";
+
+    private final ManualScheduler scheduler = new ManualScheduler();
+    private final LogCapture logs = new LogCapture(ScheduledTelemetryCollectorTest.class);
+
+    private double randomFraction = RANDOM_FRACTION_OF_THE_SHORTEST_PAUSE;
+
+    @BeforeEach
+    void captureLogs() {
+      logs.start();
+    }
+
+    @AfterEach
+    void stopCapturingLogs() {
+      logs.stop();
+    }
+
+    private ScheduledTelemetryCollector startCollector(TelemetryReportOutcome... outcomes) {
+      return startCollectorWith(1_000, outcomes);
+    }
+
+    private ScheduledTelemetryCollector startCollectorWith(
+        int queueLimit, TelemetryReportOutcome... outcomes) {
+      reporter.answerInOrder(outcomes);
+      collector =
+          new ScheduledTelemetryCollector(
+              new TelemetryCollectorOptions(
+                  "sdk-key",
+                  "https://api.test",
+                  SdkIdentity.SERVER_SDK,
+                  Map.of(),
+                  LoggerFactory.getLogger(ScheduledTelemetryCollectorTest.class),
+                  http,
+                  queueLimit,
+                  FLUSH_INTERVAL,
+                  INITIAL_FLUSH_DELAY),
+              reporter,
+              scheduler,
+              () -> randomFraction);
+      return collector;
+    }
+
+    private List<List<String>> evaluatedKeysOfReports() {
+      return reporter.reports().stream().map(ScheduledTelemetryCollectorTest::keysOf).toList();
+    }
+
+    @Test
+    void sends_no_report_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      record(collector, "evaluated-during-the-pause");
+
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE.plus(FLUSH_INTERVAL).minus(ONE_MILLISECOND));
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void sends_the_next_report_one_flush_interval_after_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(evaluatedKeysOfReports())
+          .containsExactly(List.of("rejected"), List.of("evaluated-after-the-pause"));
+    }
+
+    @Test
+    void sends_no_report_before_the_next_flush_interval_after_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL.minus(ONE_MILLISECOND));
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void pauses_at_least_the_shortest_wait_of_the_first_step() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE).minus(ONE_MILLISECOND));
+      record(collector, "evaluated-just-before-the-pause-ends");
+
+      scheduler.advanceBy(ONE_MILLISECOND.plus(FLUSH_INTERVAL));
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void pauses_at_least_the_longest_wait_of_the_first_step_when_the_spread_lands_there() {
+      randomFraction = RANDOM_FRACTION_OF_THE_LONGEST_PAUSE;
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(LONGEST_FIRST_PAUSE).minus(ONE_MILLISECOND));
+      record(collector, "evaluated-just-before-the-pause-ends");
+
+      scheduler.advanceBy(ONE_MILLISECOND.plus(FLUSH_INTERVAL));
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void sends_the_next_report_one_flush_interval_after_the_longest_wait_of_the_first_step() {
+      randomFraction = RANDOM_FRACTION_OF_THE_LONGEST_PAUSE;
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(LONGEST_FIRST_PAUSE));
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(evaluatedKeysOfReports())
+          .containsExactly(List.of("rejected"), List.of("evaluated-after-the-pause"));
+    }
+
+    @Test
+    void goes_back_to_the_flush_interval_once_a_report_is_accepted() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "accepted");
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      record(collector, "one-interval-later");
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(evaluatedKeysOfReports())
+          .containsExactly(
+              List.of("rejected"), List.of("accepted"), List.of("one-interval-later"));
+    }
+
+    @Test
+    void logs_one_warning_naming_the_rejection_and_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+
+      assertThat(logs.warnings()).containsExactly(PAUSE_WARNING_OF_30_SECONDS);
+    }
+
+    @Test
+    void pauses_longer_after_a_second_rejected_report_in_a_row() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "rejected-again");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(logs.warnings())
+          .containsExactly(PAUSE_WARNING_OF_30_SECONDS, PAUSE_WARNING_OF_1_MINUTE);
+    }
+
+    @Test
+    void sends_no_report_during_the_longer_pause_after_a_second_rejected_report_in_a_row() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "rejected-again");
+      scheduler.advanceBy(FLUSH_INTERVAL);
+      scheduler.advanceBy(SHORTEST_SECOND_PAUSE.minus(ONE_MILLISECOND));
+      record(collector, "evaluated-just-before-the-pause-ends");
+
+      scheduler.advanceBy(ONE_MILLISECOND.plus(FLUSH_INTERVAL));
+
+      assertThat(reporter.reportCount()).isEqualTo(2);
+    }
+
+    @Test
+    void starts_the_count_of_rejected_reports_over_after_an_accepted_report() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED, REJECTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "accepted");
+      scheduler.advanceBy(FLUSH_INTERVAL);
+      record(collector, "rejected-after-an-accepted-report");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(logs.warnings())
+          .containsExactly(PAUSE_WARNING_OF_30_SECONDS, PAUSE_WARNING_OF_30_SECONDS);
+    }
+
+    @Test
+    void keeps_the_count_of_rejected_reports_across_a_report_that_fails_another_way() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ANOTHER_FAILURE, REJECTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "failed-another-way");
+      scheduler.advanceBy(FLUSH_INTERVAL);
+      record(collector, "rejected-after-another-failure");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(logs.warnings())
+          .containsExactly(PAUSE_WARNING_OF_30_SECONDS, PAUSE_WARNING_OF_1_MINUTE);
+    }
+
+    @Test
+    void keeps_the_count_of_rejected_reports_across_a_flush_with_nothing_to_report() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      scheduler.advanceBy(FLUSH_INTERVAL);
+      record(collector, "rejected-after-a-flush-with-nothing-to-report");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(logs.warnings())
+          .containsExactly(PAUSE_WARNING_OF_30_SECONDS, PAUSE_WARNING_OF_1_MINUTE);
+    }
+
+    @Test
+    void reports_nothing_evaluated_while_the_rejected_report_was_in_flight() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      reporter.duringTheNextReport(() -> record(collector, "evaluated-while-in-flight"));
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY.plus(SHORTEST_FIRST_PAUSE));
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(evaluatedKeysOfReports())
+          .containsExactly(List.of("rejected"), List.of("evaluated-after-the-pause"));
+    }
+
+    @Test
+    void reports_no_context_captured_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordEvaluation(
+          evaluation("a", "hello", Context.builder().id("user-during-the-pause").build()),
+          "fallback",
+          ConfigType.STRING,
+          null,
+          null);
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(reporter.lastReport().contexts()).isEmpty();
+    }
+
+    @Test
+    void reports_no_invalid_context_kind_recorded_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(reporter.lastReport().invalidContexts()).isEmpty();
+    }
+
+    @Test
+    void sends_no_report_for_an_invalid_context_kind_recorded_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE.plus(FLUSH_INTERVAL));
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void reports_no_tracked_event_from_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordTrackedEvent(
+          TrackedEventAdmission.of(
+              "tracked-during-the-pause", null, TrackOptions.builder().build(), Instant.EPOCH));
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(reporter.lastReport().trackedEvents()).isEmpty();
+    }
+
+    @Test
+    void counts_nothing_evaluated_during_the_pause_as_dropped() {
+      ScheduledTelemetryCollector collector =
+          startCollectorWith(10, REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      for (int index = 0; index < 20; index++) {
+        record(collector, "evaluated-during-the-pause");
+      }
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(reporter.lastReport().droppedEvaluations()).isZero();
+    }
+
+    @Test
+    void recognizes_a_repeated_invalid_kind_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+
+      InvalidContextRecording repeated = collector.recordInvalidContext("Tenant");
+
+      assertThat(repeated).isEqualTo(InvalidContextRecording.KNOWN_KIND_SAMPLE);
+    }
+
+    @Test
+    void treats_an_invalid_kind_from_the_pause_as_new_once_the_pause_is_over() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+
+      InvalidContextRecording afterThePause = collector.recordInvalidContext("Tenant");
+
+      assertThat(afterThePause).isEqualTo(InvalidContextRecording.NEW_KIND_SAMPLE);
+    }
+
+    @Test
+    void sends_no_report_for_a_flush_asked_for_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+
+      collector.flush();
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void keeps_the_pause_when_a_flush_is_asked_for_during_it() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.flush();
+      scheduler.advanceBy(SHORTEST_FIRST_PAUSE);
+      record(collector, "evaluated-after-the-pause");
+
+      scheduler.advanceBy(FLUSH_INTERVAL);
+
+      assertThat(evaluatedKeysOfReports())
+          .containsExactly(List.of("rejected"), List.of("evaluated-after-the-pause"));
+    }
+
+    @Test
+    void sends_no_report_when_it_is_closed_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+      collector.recordInvalidContext("Tenant");
+
+      collector.close();
+
+      assertThat(reporter.reportCount()).isEqualTo(1);
+    }
+
+    @Test
+    void never_collects_again_once_it_is_closed_during_the_pause() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      record(collector, "rejected");
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+
+      collector.close();
+
+      assertThat(scheduler.pendingTaskCount()).isZero();
+    }
+
+    @Test
+    void logs_a_warning_naming_the_rejection_without_a_pause_when_the_report_sent_on_close_is_rejected() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED);
+      record(collector, "reported-on-close");
+
+      collector.close();
+
+      assertThat(logs.warnings())
+          .containsExactly("[TelemetryCollector] A telemetry report was rejected with status 401.");
+    }
+
+    @Test
+    void logs_a_warning_naming_the_rejection_without_a_pause_when_the_rejection_arrives_after_close() {
+      ScheduledTelemetryCollector collector = startCollector(REJECTED, ACCEPTED);
+      reporter.duringTheNextReport(collector::close);
+      record(collector, "in-flight-when-closed");
+
+      scheduler.advanceBy(INITIAL_FLUSH_DELAY);
+
+      assertThat(logs.warnings())
+          .containsExactly("[TelemetryCollector] A telemetry report was rejected with status 401.");
     }
   }
 
@@ -608,9 +1047,9 @@ class ScheduledTelemetryCollectorTest {
     }
 
     @Test
-    void after_a_fatal_response_a_kind_is_never_forgotten_or_reported() {
+    void after_an_unusable_url_ended_collection_a_kind_is_never_forgotten_or_reported() {
       ScheduledTelemetryCollector collector = collector();
-      reporter.respondWith(ReporterResponse.FATAL);
+      reporter.answerInOrder(new TelemetryReportOutcome.UrlUnusable());
       record(collector, "a");
       collector.flush();
 
@@ -771,7 +1210,7 @@ class ScheduledTelemetryCollectorTest {
     @Test
     void keeps_nothing_and_logs_no_warning_for_an_event_tracked_after_collection_stopped() {
       ScheduledTelemetryCollector collector = collector();
-      reporter.respondWith(ReporterResponse.FATAL);
+      reporter.answerInOrder(new TelemetryReportOutcome.UrlUnusable());
       collector.recordTrackedEvent(admissionNamed("checkout-completed"));
       collector.flush();
       appender.list.clear();

@@ -2,15 +2,13 @@ package com.configdirector.internal.telemetry;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import ch.qos.logback.classic.Level;
-import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import com.configdirector.ConfigEvaluation;
 import com.configdirector.ConfigType;
 import com.configdirector.Context;
 import com.configdirector.EvaluationReason;
 import com.configdirector.internal.SdkIdentity;
 import com.configdirector.internal.transport.HttpClient;
+import com.configdirector.testing.LogCapture;
 import com.configdirector.testing.TestHttpServer;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -23,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -285,10 +284,10 @@ class HttpEventReporterTest {
     void is_not_worth_a_request() {
       HttpEventReporter reporter = reporterAgainst(200);
 
-      ReporterResponse response =
+      TelemetryReportOutcome outcome =
           reporter.report(new EventReport(List.of(), 0, List.of(), 0, List.of(), List.of()));
 
-      assertThat(response.success()).isTrue();
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.NothingToReport());
       assertThat(server.connectionCount()).isZero();
     }
 
@@ -304,93 +303,112 @@ class HttpEventReporterTest {
   @DisplayName("failures")
   class Failures {
 
-    @Test
-    void a_successful_status_reports_success() {
-      ReporterResponse response = reporterAgainst(200).report(reportOf(event("a", null)));
+    private final LogCapture logs = new LogCapture(HttpEventReporterTest.class);
 
-      assertThat(response.success()).isTrue();
-      assertThat(response.fatal()).isFalse();
+    @BeforeEach
+    void captureLogs() {
+      logs.start();
+    }
+
+    @AfterEach
+    void stopCapturingLogs() {
+      logs.stop();
     }
 
     @Test
-    void a_client_error_is_fatal() {
-      ReporterResponse response = reporterAgainst(401).report(reportOf(event("a", null)));
+    void a_successful_status_is_accepted() {
+      TelemetryReportOutcome outcome = reporterAgainst(200).report(reportOf(event("a", null)));
 
-      assertThat(response.success()).isFalse();
-      assertThat(response.fatal()).isTrue();
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.Accepted());
+    }
+
+    @Test
+    void a_401_is_a_rejection_named_by_its_status() {
+      TelemetryReportOutcome outcome = reporterAgainst(401).report(reportOf(event("a", null)));
+
+      assertThat(outcome)
+          .isEqualTo(new TelemetryReportOutcome.Rejected(401));
+    }
+
+    @Test
+    void a_404_is_a_rejection_named_by_its_status() {
+      TelemetryReportOutcome outcome = reporterAgainst(404).report(reportOf(event("a", null)));
+
+      assertThat(outcome)
+          .isEqualTo(new TelemetryReportOutcome.Rejected(404));
+    }
+
+    @Test
+    void leaves_the_warning_about_a_rejected_report_to_the_collector() {
+      HttpEventReporter reporter = reporterAgainst(401);
+
+      reporter.report(reportOf(event("a", null)));
+
+      assertThat(logs.warnings()).isEmpty();
+    }
+
+    @Test
+    void keeps_sending_after_a_rejected_report() {
+      HttpEventReporter reporter = reporterAgainst(401);
+      reporter.report(reportOf(event("a", null)));
+
+      reporter.report(reportOf(event("b", null)));
+
+      assertThat(snapshot(bodies)).hasSize(2);
     }
 
     @Test
     void a_report_too_large_for_the_server_is_discarded_and_the_next_one_still_goes_out() {
       HttpEventReporter reporter = reporterAgainst(413);
 
-      ReporterResponse response = reporter.report(reportOf(event("a", null)));
+      TelemetryReportOutcome outcome = reporter.report(reportOf(event("a", null)));
       reporter.report(reportOf(event("b", null)));
 
-      assertThat(response.success()).isFalse();
-      assertThat(response.fatal()).isFalse();
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.AnotherFailure());
       assertThat(snapshot(bodies)).hasSize(2);
     }
 
     @Test
     void logs_a_warning_for_a_report_too_large_for_the_server() {
-      ch.qos.logback.classic.Logger logger =
-          (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(HttpEventReporterTest.class);
-      ListAppender<ILoggingEvent> appender = new ListAppender<>();
-      appender.start();
-      logger.addAppender(appender);
-      try {
-        reporterAgainst(413).report(reportOf(event("a", null)));
+      HttpEventReporter reporter = reporterAgainst(413);
 
-        assertThat(appender.list.stream().filter(event -> event.getLevel() == Level.WARN))
-            .hasSize(1);
-      } finally {
-        logger.detachAppender(appender);
-      }
-    }
-
-    @Test
-    void a_rate_limit_is_worth_retrying() {
-      ReporterResponse response = reporterAgainst(429).report(reportOf(event("a", null)));
-
-      assertThat(response.success()).isFalse();
-      assertThat(response.fatal()).isFalse();
-    }
-
-    @Test
-    void a_server_error_is_worth_retrying() {
-      ReporterResponse response = reporterAgainst(503).report(reportOf(event("a", null)));
-
-      assertThat(response.success()).isFalse();
-      assertThat(response.fatal()).isFalse();
-    }
-
-    @Test
-    void stops_sending_after_a_fatal_response() {
-      HttpEventReporter reporter = reporterAgainst(401);
       reporter.report(reportOf(event("a", null)));
 
-      ReporterResponse response = reporter.report(reportOf(event("b", null)));
-
-      assertThat(response.fatal()).isTrue();
-      assertThat(snapshot(bodies)).hasSize(1);
+      assertThat(logs.warnings())
+          .containsExactly(
+              "[EventReporter] The telemetry endpoint responded with status 413. The events in this"
+                  + " report were discarded.");
     }
 
     @Test
-    void a_connection_error_is_worth_retrying() {
+    void a_rate_limit_is_another_failure() {
+      TelemetryReportOutcome outcome = reporterAgainst(429).report(reportOf(event("a", null)));
+
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.AnotherFailure());
+    }
+
+    @Test
+    void a_server_error_is_another_failure() {
+      TelemetryReportOutcome outcome = reporterAgainst(503).report(reportOf(event("a", null)));
+
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.AnotherFailure());
+    }
+
+    @Test
+    void a_connection_error_is_another_failure() {
       server = start(TestHttpServer.Session::close);
 
-      ReporterResponse response = reporterFor(server.url("/")).report(reportOf(event("a", null)));
+      TelemetryReportOutcome outcome =
+          reporterFor(server.url("/")).report(reportOf(event("a", null)));
 
-      assertThat(response.success()).isFalse();
-      assertThat(response.fatal()).isFalse();
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.AnotherFailure());
     }
 
     @Test
-    void an_unusable_url_is_fatal() {
-      ReporterResponse response = reporterFor("not-a-url").report(reportOf(event("a", null)));
+    void an_unusable_url_ends_telemetry() {
+      TelemetryReportOutcome outcome = reporterFor("not-a-url").report(reportOf(event("a", null)));
 
-      assertThat(response.fatal()).isTrue();
+      assertThat(outcome).isEqualTo(new TelemetryReportOutcome.UrlUnusable());
     }
 
     @Test

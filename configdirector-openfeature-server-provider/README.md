@@ -99,7 +99,7 @@ Client client = api.getClient();
 boolean newCheckout = client.getBooleanValue("new-checkout", false);
 ```
 
-`setProviderAndWait` waits up to the connection timeout, 3 seconds by default, for config to arrive. If none arrives in time, or ConfigDirector rejects the server SDK key, it throws `dev.openfeature.sdk.exceptions.ProviderNotReadyError` and OpenFeature reports the `ERROR` state. Evaluations then return their in-code default values with `PROVIDER_NOT_READY`. After a timeout the provider keeps connecting, and OpenFeature reports `READY` once config arrives.
+`setProviderAndWait` waits up to the connection timeout, 3 seconds by default, for config to arrive. If none arrives in time, or ConfigDirector rejects the server SDK key, it throws `dev.openfeature.sdk.exceptions.ProviderNotReadyError` and OpenFeature reports the `ERROR` state. A rejection fails it without waiting for the timeout. Evaluations then return their in-code default values with `PROVIDER_NOT_READY`. The provider keeps connecting either way, after a rejection first within a minute, then at growing waits of up to an hour, and OpenFeature reports `READY` once config arrives.
 
 To start without waiting for ConfigDirector, call `api.setProvider` instead, which initializes the provider in the background, or catch the exception:
 

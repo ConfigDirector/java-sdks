@@ -36,6 +36,13 @@ public interface ConfigDirectorClient extends AutoCloseable {
    * Connects and waits for the first config state, bounded by the configured timeout. An offline
    * client loads its values instead and is ready when this returns.
    *
+   * <p>If the connection fails or is interrupted for a transient reason, such as a network error or
+   * a server error, the client keeps trying to connect. If ConfigDirector rejects a streaming
+   * connection or a poll (a 4xx status other than 429, such as a 401 for a server SDK key it does
+   * not accept), this returns without waiting for the timeout, the client logs an error, and it
+   * keeps retrying with longer waits, from about a minute up to an hour. In polling mode the next
+   * poll waits the longer of the polling interval and that wait.
+   *
    * @throws ConfigDirectorInitializationException if the client is offline and its values cannot
    *     be loaded: the file is missing, unreadable, not a JSON object or holds a value such as
    *     {@code null}, both a file and values were given, or either was given in a mode that

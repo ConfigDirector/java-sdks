@@ -242,7 +242,7 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
           "[ConfigDirectorClient] Timed out waiting for initialization after {}. {}",
           timeout,
           live.mode() == LiveConnectionMode.STREAMING
-              ? "The client will continue to retry since there were no fatal errors detected. "
+              ? "The client will continue to retry. "
                   + "Configs will return the default value until the connection succeeds."
               : "Since the client was configured without streaming, configs may not update and "
                   + "will always return the default value.");

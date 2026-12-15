@@ -4,6 +4,8 @@ import com.configdirector.internal.eventsource.EventSourceClient;
 import com.configdirector.internal.eventsource.EventSourceMessage;
 import com.configdirector.internal.eventsource.ReadyState;
 import com.configdirector.internal.eventsource.ReconnectionState;
+import com.configdirector.internal.transport.Retries.FailedRequest;
+import com.configdirector.internal.transport.Retries.RetryOfAFailedRequest;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -11,8 +13,9 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 
@@ -24,14 +27,6 @@ public final class StreamingTransport implements Transport {
   // Fixed by the protocol rather than configurable: the dashboard decides a streaming session has
   // died by how long ago its last heartbeat arrived, so every SDK has to beat on the same interval.
   private static final Duration HEARTBEAT_INTERVAL = Duration.ofSeconds(90);
-
-  // 2^9 = 512 seconds, which caps the backoff just under 10 minutes.
-  private static final int MAX_BACKOFF_EXPONENT = 9;
-
-  // How much of each delay is fixed; the rest is drawn at random. Half and half keeps the delay
-  // growing with every attempt while spreading a fleet that all lost the stream at the same
-  // moment.
-  private static final double FIXED_SHARE = 0.5;
 
   // Past this many attempts a reconnect is no longer routine and deserves a louder log level.
   private static final int QUIET_ATTEMPTS = 5;
@@ -49,7 +44,9 @@ public final class StreamingTransport implements Transport {
   private final Duration heartbeatInterval;
 
   private final AtomicReference<EventSourceClient> client = new AtomicReference<>();
-  private final AtomicReference<ConfigDirectorConnectionException> fatalError = new AtomicReference<>();
+  private final AtomicReference<ConfigDirectorConnectionException> rejectionReportedInFull =
+      new AtomicReference<>();
+  private final AtomicInteger rejectionsInARow = new AtomicInteger();
   private final AtomicReference<String> sessionId = new AtomicReference<>();
   private final AtomicReference<ScheduledExecutorService> heartbeat = new AtomicReference<>();
   private volatile CountDownLatch settled = new CountDownLatch(1);
@@ -87,7 +84,8 @@ public final class StreamingTransport implements Transport {
   public void connect(Duration timeout) {
     close();
     settled = new CountDownLatch(1);
-    fatalError.set(null);
+    rejectionReportedInFull.set(null);
+    AtomicBoolean applicationAskedForTheRequest = new AtomicBoolean(true);
 
     EventSourceClient stream =
         EventSourceClient.builder(url)
@@ -95,13 +93,13 @@ public final class StreamingTransport implements Transport {
             .headers(options.requestHeaders())
             .body(this::buildRequestBody)
             .logger(logger)
+            .sleeper(options.sleeper())
             .readTimeout(readTimeout)
-            .onConnect(this::onConnect)
+            .onConnect(() -> onConnect(applicationAskedForTheRequest))
             .onDisconnect(() -> logger.debug("[StreamingTransport] Disconnected"))
             .onError(error -> logger.debug("[StreamingTransport] The stream failed", error))
             .onMessage(this::onMessage)
-            .shouldReconnect(this::shouldReconnect)
-            .calculateReconnectDelay(this::reconnectDelay)
+            .calculateReconnectDelay(state -> retryDelay(state, applicationAskedForTheRequest))
             .build();
     client.set(stream);
     stream.connect();
@@ -111,9 +109,9 @@ public final class StreamingTransport implements Transport {
     // the client reports itself unready until config state arrives.
     awaitSettled(timeout);
 
-    ConfigDirectorConnectionException fatal = fatalError.get();
-    if (fatal != null) {
-      throw fatal;
+    ConfigDirectorConnectionException rejection = rejectionReportedInFull.get();
+    if (rejection != null) {
+      throw rejection;
     }
   }
 
@@ -194,8 +192,10 @@ public final class StreamingTransport implements Transport {
     }
   }
 
-  private void onConnect() {
+  private void onConnect(AtomicBoolean applicationAskedForTheRequest) {
     logger.debug("[StreamingTransport] Connected");
+    rejectionsInARow.set(0);
+    applicationAskedForTheRequest.set(false);
     settled.countDown();
   }
 
@@ -215,37 +215,51 @@ public final class StreamingTransport implements Transport {
     options.onBundle().accept(bundle);
   }
 
-  private boolean shouldReconnect(ReconnectionState state) {
-    if (!Transports.isFatalStatus(state.status())) {
-      return true;
-    }
-    ConfigDirectorConnectionException fatal =
-        Transports.fatalStatusError(
-            state.status(), state.error() == null ? null : state.error().getMessage());
-    fatalError.set(fatal);
-    logger.error("[StreamingTransport] {}", fatal.getMessage());
-    // Whoever is still blocked in connect() is waiting for exactly this.
-    settled.countDown();
-    return false;
-  }
+  private Duration retryDelay(
+      ReconnectionState state, AtomicBoolean applicationAskedForTheRequest) {
+    RetryOfAFailedRequest retry =
+        Retries.retryOfAFailedRequest(
+            new FailedRequest(
+                Retries.isRejectionStatus(state.status()),
+                rejectionsInARow.get(),
+                state.attempt(),
+                applicationAskedForTheRequest.getAndSet(false),
+                options.randomFractions().getAsDouble()));
+    rejectionsInARow.set(retry.rejectionsInARow());
 
-  // Package private so the distribution can be sampled without a stream behind it.
-  static Duration backoffDelay(int attempt) {
-    int exponent = Math.min(Math.max(attempt, 1), MAX_BACKOFF_EXPONENT);
-    long ceiling = TimeUnit.SECONDS.toMillis(1L << exponent);
-    long fixed = (long) (ceiling * FIXED_SHARE);
-    return Duration.ofMillis(fixed + ThreadLocalRandom.current().nextLong(ceiling - fixed));
-  }
-
-  private Duration reconnectDelay(ReconnectionState state) {
-    Duration delay = backoffDelay(state.attempt());
-    if (state.attempt() <= QUIET_ATTEMPTS) {
-      logger.info(
-          "[StreamingTransport] Scheduling reconnect attempt #{} in {}.", state.attempt(), delay);
-    } else {
+    if (retry instanceof RetryOfAFailedRequest.RejectionReportedInFull) {
+      reportRejection(state.status(), retry.waitBeforeTheNextAttempt());
+    } else if (retry instanceof RetryOfAFailedRequest.RejectionLoggedAsAWarning) {
       logger.warn(
-          "[StreamingTransport] Scheduling reconnect attempt #{} in {}.", state.attempt(), delay);
+          "[StreamingTransport] Connection failed with status: {} again. The client will try"
+              + " again in {}.",
+          state.status(),
+          Retries.waitInWords(retry.waitBeforeTheNextAttempt()));
+    } else if (retry instanceof RetryOfAFailedRequest.AnotherFailure) {
+      logReconnectAttempt(state.attempt(), retry.waitBeforeTheNextAttempt());
     }
-    return delay;
+    return retry.waitBeforeTheNextAttempt();
+  }
+
+  private void reportRejection(Integer status, Duration wait) {
+    ConfigDirectorConnectionException rejection =
+        new ConfigDirectorConnectionException(
+            "Connection failed with status: "
+                + status
+                + ". The client will try again in "
+                + Retries.waitInWords(wait)
+                + ".",
+            status);
+    rejectionReportedInFull.set(rejection);
+    logger.error("[StreamingTransport] {}", rejection.getMessage());
+    settled.countDown();
+  }
+
+  private void logReconnectAttempt(int attempt, Duration delay) {
+    if (attempt <= QUIET_ATTEMPTS) {
+      logger.info("[StreamingTransport] Scheduling reconnect attempt #{} in {}.", attempt, delay);
+    } else {
+      logger.warn("[StreamingTransport] Scheduling reconnect attempt #{} in {}.", attempt, delay);
+    }
   }
 }
