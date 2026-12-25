@@ -19,9 +19,11 @@ import com.configdirector.internal.evaluation.EvaluationContext;
 import com.configdirector.internal.evaluation.EnumTypeConstraints;
 import com.configdirector.internal.evaluation.NumericTypeConstraints;
 import com.configdirector.internal.evaluation.PercentageRule;
+import com.configdirector.internal.evaluation.Prerequisite;
 import com.configdirector.internal.evaluation.Rule;
 import com.configdirector.internal.evaluation.Segment;
 import com.configdirector.internal.evaluation.SegmentCondition;
+import com.configdirector.internal.evaluation.TargetingRules;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
@@ -358,6 +360,54 @@ class BundleParserTest {
       assertThat(((ConditionalRule) config.target().rules().get(0)).variationId()).isNull();
       assertThat(((PercentageRule) config.target().rules().get(1)).percentages().get(0).variationId())
           .isNull();
+    }
+  }
+
+  @Nested
+  @DisplayName("prerequisites")
+  class Prerequisites {
+
+    private static final String DEPENDENT_CONFIG =
+        """
+        {"configs":{"checkout-cta":{
+          "id":"c1","key":"checkout-cta","type":"string",
+          "target":{"defaultValue":"Start","defaultValueId":"dv1","rules":[],
+            "prerequisites":[
+              {"configId":"c2","operator":"is one of","targetValues":["true"]},
+              {"configId":"c3","operator":"is NOT one of","targetValues":["pro","team"]}],
+            "prerequisitesNotMetValue":"Check out",
+            "prerequisitesNotMetValueId":"v-check-out",
+            "prerequisitesNotMetVariationId":"holdout-id"}
+        }}}
+        """;
+
+    @Test
+    void reads_the_prerequisites_in_the_order_the_server_sent_them() {
+      assertThat(onlyConfig(DEPENDENT_CONFIG).target().prerequisites())
+          .containsExactly(
+              new Prerequisite("c2", "is one of", List.of("true")),
+              new Prerequisite("c3", "is NOT one of", List.of("pro", "team")));
+    }
+
+    @Test
+    void reads_the_not_met_value_with_its_value_id_and_variation_id() {
+      TargetingRules target = onlyConfig(DEPENDENT_CONFIG).target();
+
+      assertThat(target.prerequisitesNotMetValue()).isEqualTo("Check out");
+      assertThat(target.prerequisitesNotMetValueId()).isEqualTo("v-check-out");
+      assertThat(target.prerequisitesNotMetVariationId()).isEqualTo("holdout-id");
+    }
+
+    @Test
+    void a_config_without_the_prerequisites_field_has_none() {
+      Config config =
+          onlyConfig(
+              """
+              {"configs":{"k":{"id":"c1","key":"k","type":"string",
+                "target":{"defaultValue":"Begin","rules":[]}}}}
+              """);
+
+      assertThat(config.target().prerequisites()).isEmpty();
     }
   }
 

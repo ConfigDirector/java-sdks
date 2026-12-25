@@ -18,7 +18,7 @@ final class Resolutions {
               .variant(variantOf(evaluation))
               .reason(Reason.TARGETING_MATCH.toString())
               .build();
-      case ROLLOUT_SKIPPED_NO_IDENTIFIER ->
+      case ROLLOUT_SKIPPED_NO_IDENTIFIER, PREREQUISITE_NOT_MET ->
           ProviderEvaluation.<T>builder()
               .value(value)
               .variant(variantOf(evaluation))

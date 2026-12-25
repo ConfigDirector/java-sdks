@@ -56,7 +56,7 @@ class SegmentEvaluatorTest {
       Map.of(ACME, new Segment(List.of(List.of(emailEndsWith("@acme.com")))));
 
   private String servedTo(Config config, Map<String, Segment> segments, Map<String, Object> traits) {
-    return evaluator.evaluate(config, withTraits(traits), segments).value();
+    return evaluator.evaluate(config, withTraits(traits), segments, Map.of()).value();
   }
 
   @Nested
@@ -201,8 +201,8 @@ class SegmentEvaluatorTest {
       EvaluationContext old =
           new EvaluationContext(Context.builder().id("u1").build(), new Metadata(null, "1.9.0"));
 
-      assertThat(evaluator.evaluate(config, modern, segments).value()).isEqualTo("modern");
-      assertThat(evaluator.evaluate(config, old, segments).value()).isEqualTo("hello");
+      assertThat(evaluator.evaluate(config, modern, segments, Map.of()).value()).isEqualTo("modern");
+      assertThat(evaluator.evaluate(config, old, segments, Map.of()).value()).isEqualTo("hello");
     }
   }
 }

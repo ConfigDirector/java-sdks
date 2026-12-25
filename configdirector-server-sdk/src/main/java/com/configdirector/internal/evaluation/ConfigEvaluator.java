@@ -4,12 +4,16 @@ import com.configdirector.ConfigState;
 import com.configdirector.EvaluationReason;
 import com.configdirector.Variation;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class ConfigEvaluator {
+
+  private static final int LONGEST_PREREQUISITE_CHAIN = 5;
+  private static final int FIRST_CHAIN_POSITION = 1;
 
   private static final RuleServing NOT_MATCHED = new RuleServing.NotMatched();
   private static final RuleServing ROLLOUT_SKIPPED_NO_IDENTIFIER =
@@ -30,19 +34,39 @@ public final class ConfigEvaluator {
   }
 
   public ConfigState evaluate(Config config, EvaluationContext context) {
-    return evaluate(config, context, Map.of());
+    return evaluate(config, context, Map.of(), Map.of());
   }
 
   public ConfigState evaluate(
-      Config config, EvaluationContext context, Map<String, Segment> segments) {
-    return evaluateWithReason(config, context, segments).state();
+      Config config,
+      EvaluationContext context,
+      Map<String, Segment> segments,
+      Map<String, Config> configsById) {
+    return evaluateWithReason(config, context, segments, configsById).state();
   }
 
   public ServedConfig evaluateWithReason(
-      Config config, EvaluationContext context, Map<String, Segment> segments) {
+      Config config,
+      EvaluationContext context,
+      Map<String, Segment> segments,
+      Map<String, Config> configsById) {
+    return evaluateAtChainPosition(config, context, segments, configsById, FIRST_CHAIN_POSITION);
+  }
+
+  private ServedConfig evaluateAtChainPosition(
+      Config config,
+      EvaluationContext context,
+      Map<String, Segment> segments,
+      Map<String, Config> configsById,
+      int chainPosition) {
     TargetingRules target = config.target();
     if (target == null) {
       return servedConfig(config, NO_VALUE, EvaluationReason.FOUND_MATCH);
+    }
+    for (Prerequisite prerequisite : target.prerequisites()) {
+      if (!prerequisiteIsMet(prerequisite, context, segments, configsById, chainPosition)) {
+        return servedConfig(config, notMetValue(target), EvaluationReason.PREREQUISITE_NOT_MET);
+      }
     }
 
     // Already ordered by TargetingRules, which sorts once at parse time.
@@ -61,6 +85,41 @@ public final class ConfigEvaluator {
             ? EvaluationReason.ROLLOUT_SKIPPED_NO_IDENTIFIER
             : EvaluationReason.FOUND_MATCH;
     return servedConfig(config, defaultTargetingRuleValue(target), reason);
+  }
+
+  private boolean prerequisiteIsMet(
+      Prerequisite prerequisite,
+      EvaluationContext context,
+      Map<String, Segment> segments,
+      Map<String, Config> configsById,
+      int dependentConfigChainPosition) {
+    Config prerequisiteConfig = configsById.get(prerequisite.configId());
+    if (prerequisiteConfig == null || dependentConfigChainPosition == LONGEST_PREREQUISITE_CHAIN) {
+      return false;
+    }
+    ServedConfig served =
+        evaluateAtChainPosition(
+            prerequisiteConfig, context, segments, configsById, dependentConfigChainPosition + 1);
+    return servedValueMeets(prerequisite, served.state().value());
+  }
+
+  private static boolean servedValueMeets(Prerequisite prerequisite, String servedValue) {
+    boolean servedValueIsListed =
+        servedValue != null && prerequisite.targetValues().contains(servedValue);
+    return switch (prerequisite.operator().toLowerCase(Locale.ROOT)) {
+      case "is one of" -> servedValueIsListed;
+      case "is not one of" -> !servedValueIsListed;
+      default -> false;
+    };
+  }
+
+  private static RuleServing.ServedValue notMetValue(TargetingRules target) {
+    return new RuleServing.ServedValue(
+        target.prerequisitesNotMetValue(),
+        target.prerequisitesNotMetValueId(),
+        target.prerequisitesNotMetVariationId(),
+        null,
+        null);
   }
 
   private static RuleServing.ServedValue defaultTargetingRuleValue(TargetingRules target) {

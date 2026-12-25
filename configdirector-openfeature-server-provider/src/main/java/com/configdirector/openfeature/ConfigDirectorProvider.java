@@ -56,10 +56,14 @@ import java.util.function.Consumer;
  * is not a string, is ignored as a whole: the evaluation still resolves successfully, to the value
  * for no context, and the SDK logs an error.
  *
- * <p>A context with neither a targeting key nor an {@code id} skips percentage rollouts: the flag
- * resolves to the default targeting rule value with the reason {@code DEFAULT}, and the targeting
- * rules after the rollout are not tried. The {@code variant} is the variation's name when the
- * config has variations and the variation served has a name, and otherwise the value's ID.
+ * <p>A context with neither a targeting key nor an {@code id} skips percentage rollouts: the
+ * targeting rules after the rollout are tried, and when none applies the flag resolves to the
+ * default targeting rule value with the reason {@code DEFAULT}. The {@code variant} is the
+ * variation's name when the config has variations and the variation served has a name, and
+ * otherwise the value's ID.
+ *
+ * <p>A context that does not meet a config's prerequisites resolves to the config's not-met value,
+ * with the reason {@code DEFAULT} and the {@code variant} of that value.
  *
  * <p>A call to OpenFeature's {@code track} reports the event to ConfigDirector with the next
  * telemetry batch. The value of the tracking event details is sent as the event's value, their

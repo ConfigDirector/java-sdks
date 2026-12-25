@@ -69,6 +69,19 @@ class EvaluationTypesTest {
     }
 
     @Test
+    void targeting_rules_normalize_a_null_prerequisite_list() {
+      TargetingRules target =
+          new TargetingRules("fallback", null, null, List.of(), null, null, null, null);
+
+      assertThat(target.prerequisites()).isEmpty();
+    }
+
+    @Test
+    void a_prerequisite_normalizes_its_null_target_list() {
+      assertThat(new Prerequisite("config-1", "is one of", null).targetValues()).isEmpty();
+    }
+
+    @Test
     void targeting_rules_come_back_ordered() {
       // Sorted here rather than on every evaluation, so the evaluator can walk the list as it is.
       TargetingRules target =

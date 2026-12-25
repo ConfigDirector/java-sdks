@@ -5,7 +5,14 @@ import java.util.Comparator;
 import java.util.List;
 
 public record TargetingRules(
-    String defaultValue, String defaultValueId, String defaultVariationId, List<Rule> rules) {
+    String defaultValue,
+    String defaultValueId,
+    String defaultVariationId,
+    List<Rule> rules,
+    List<Prerequisite> prerequisites,
+    String prerequisitesNotMetValue,
+    String prerequisitesNotMetValueId,
+    String prerequisitesNotMetVariationId) {
 
   private static final Comparator<Rule> BY_ORDER =
       Comparator.comparing(Rule::order, Comparator.nullsLast(Comparator.naturalOrder()));
@@ -21,5 +28,11 @@ public record TargetingRules(
       ordered.sort(BY_ORDER);
       rules = List.copyOf(ordered);
     }
+    prerequisites = prerequisites == null ? List.of() : List.copyOf(prerequisites);
+  }
+
+  public TargetingRules(
+      String defaultValue, String defaultValueId, String defaultVariationId, List<Rule> rules) {
+    this(defaultValue, defaultValueId, defaultVariationId, rules, List.of(), null, null, null);
   }
 }

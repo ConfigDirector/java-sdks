@@ -11,6 +11,7 @@ import com.configdirector.internal.evaluation.Config;
 import com.configdirector.internal.evaluation.ConfigVariation;
 import com.configdirector.internal.evaluation.Percentage;
 import com.configdirector.internal.evaluation.PercentageRule;
+import com.configdirector.internal.evaluation.Prerequisite;
 import com.configdirector.internal.evaluation.Rule;
 import com.configdirector.internal.evaluation.Segment;
 import com.configdirector.internal.evaluation.SegmentCondition;
@@ -113,9 +114,20 @@ public final class BundleParser {
             asString(target.get("defaultValue")),
             optionalString(target.get("defaultValueId")),
             optionalString(target.get("defaultVariationId")),
-            map(target.get("rules"), element -> parseRule(object(element)))),
+            map(target.get("rules"), element -> parseRule(object(element))),
+            map(target.get("prerequisites"), element -> parsePrerequisite(object(element))),
+            asString(target.get("prerequisitesNotMetValue")),
+            optionalString(target.get("prerequisitesNotMetValueId")),
+            optionalString(target.get("prerequisitesNotMetVariationId"))),
         map(raw.get("variations"), element -> parseVariation(object(element))),
         parseTypeConstraints(raw.get("typeConstraints")));
+  }
+
+  private static Prerequisite parsePrerequisite(JsonObject raw) {
+    return new Prerequisite(
+        requiredString(raw, "configId"),
+        requiredString(raw, "operator"),
+        map(raw.get("targetValues"), BundleParser::asString));
   }
 
   private static Rule parseRule(JsonObject raw) {

@@ -620,7 +620,10 @@ class ConfigEvaluatorTest {
 
     private ServedConfig evaluateWithoutAnIdentifier(Config config) {
       return evaluator.evaluateWithReason(
-          config, new EvaluationContext(Context.builder().name("Ada").build(), null), Map.of());
+          config,
+          new EvaluationContext(Context.builder().name("Ada").build(), null),
+          Map.of(),
+          Map.of());
     }
 
     @Test
@@ -657,7 +660,8 @@ class ConfigEvaluatorTest {
     @Test
     void no_evaluation_context_at_all_skips_the_rollout() {
       ServedConfig served =
-          evaluator.evaluateWithReason(experiment(EVERYONE_GETS_THE_TREATMENT), null, Map.of());
+          evaluator.evaluateWithReason(
+              experiment(EVERYONE_GETS_THE_TREATMENT), null, Map.of(), Map.of());
 
       assertThat(served.reason()).isEqualTo(EvaluationReason.ROLLOUT_SKIPPED_NO_IDENTIFIER);
       assertThat(served.state().value()).isEqualTo("Start");
@@ -669,6 +673,7 @@ class ConfigEvaluatorTest {
           evaluator.evaluateWithReason(
               experiment(EVERYONE_GETS_THE_TREATMENT),
               new EvaluationContext(null, null),
+              Map.of(),
               Map.of());
 
       assertThat(served.reason()).isEqualTo(EvaluationReason.ROLLOUT_SKIPPED_NO_IDENTIFIER);
@@ -717,6 +722,7 @@ class ConfigEvaluatorTest {
           evaluator.evaluateWithReason(
               experiment(proPlansGetTheTreatment, version2GetsNewCopy),
               proPlanOnVersion2WithoutAnIdentifier,
+              Map.of(),
               Map.of());
 
       assertThat(served.reason()).isEqualTo(EvaluationReason.FOUND_MATCH);
@@ -792,7 +798,7 @@ class ConfigEvaluatorTest {
     void a_context_with_an_identifier_is_served_by_the_rollout() {
       ServedConfig served =
           evaluator.evaluateWithReason(
-              experiment(EVERYONE_GETS_THE_TREATMENT), contextFor("u1"), Map.of());
+              experiment(EVERYONE_GETS_THE_TREATMENT), contextFor("u1"), Map.of(), Map.of());
 
       assertThat(served.reason()).isEqualTo(EvaluationReason.FOUND_MATCH);
       assertThat(served.state().value()).isEqualTo("Try");

@@ -48,12 +48,15 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -361,7 +364,25 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     }
   }
 
-  private record ServedDefinitions(Map<String, Config> configs, Map<String, Segment> segments) {}
+  private record ServedDefinitions(
+      Map<String, Config> configs,
+      Map<String, Segment> segments,
+      Map<String, Config> configsById) {
+
+    private static final ServedDefinitions NONE = new ServedDefinitions(Map.of(), Map.of());
+
+    ServedDefinitions(Map<String, Config> configs, Map<String, Segment> segments) {
+      this(configs, segments, configsByIdOf(configs));
+    }
+
+    private static Map<String, Config> configsByIdOf(Map<String, Config> configs) {
+      Map<String, Config> configsById = new HashMap<>();
+      for (Config config : configs.values()) {
+        configsById.put(config.id(), config);
+      }
+      return Collections.unmodifiableMap(configsById);
+    }
+  }
 
   private static List<String> keysAbsentFrom(
       Map<String, Config> previous, Map<String, Config> updated) {
@@ -375,14 +396,42 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
   }
 
   private static List<String> keysUpdatedBy(ConfigBundle bundle, Map<String, Config> served) {
-    List<String> updated = new ArrayList<>();
-    for (Map.Entry<String, Config> entry : new TreeMap<>(served).entrySet()) {
-      if (bundle.configs().containsKey(entry.getKey())
-          || usesAnySegment(entry.getValue(), bundle.segments())) {
-        updated.add(entry.getKey());
+    Set<String> updated = new TreeSet<>();
+    served.forEach(
+        (key, definition) -> {
+          if (bundle.configs().containsKey(key) || usesAnySegment(definition, bundle.segments())) {
+            updated.add(key);
+          }
+        });
+    return List.copyOf(withDependentConfigKeys(updated, served));
+  }
+
+  private static Set<String> withDependentConfigKeys(
+      Set<String> updatedKeys, Map<String, Config> served) {
+    Set<String> listedKeys = new TreeSet<>(updatedKeys);
+    Set<String> newlyListedKeys = updatedKeys;
+    while (!newlyListedKeys.isEmpty()) {
+      Set<String> newlyListedConfigIds = new HashSet<>();
+      for (String key : newlyListedKeys) {
+        newlyListedConfigIds.add(served.get(key).id());
       }
+      Set<String> dependentKeys = new HashSet<>();
+      served.forEach(
+          (key, definition) -> {
+            if (!listedKeys.contains(key)
+                && hasPrerequisiteOnAnyConfig(definition, newlyListedConfigIds)) {
+              dependentKeys.add(key);
+            }
+          });
+      listedKeys.addAll(dependentKeys);
+      newlyListedKeys = dependentKeys;
     }
-    return updated;
+    return listedKeys;
+  }
+
+  private static boolean hasPrerequisiteOnAnyConfig(Config definition, Set<String> configIds) {
+    return definition.target().prerequisites().stream()
+        .anyMatch(prerequisite -> configIds.contains(prerequisite.configId()));
   }
 
   private static boolean usesAnySegment(Config definition, Map<String, Segment> segments) {
@@ -407,17 +456,10 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
   private void notifyWatchers(Map<String, List<Watcher>> affected, ServedDefinitions published) {
     affected.forEach(
         (key, entries) -> {
-          Config definition = published.configs().get(key);
           for (Watcher watcher : entries) {
             try {
               watcher.notify(
-                  evaluate(
-                          key,
-                          definition,
-                          watcher.defaultValue(),
-                          watcher.context(),
-                          published.segments())
-                      .value());
+                  evaluate(key, watcher.defaultValue(), watcher.context(), published).value());
             } catch (RuntimeException error) {
               // One faulty watcher must not cost the others their update, and must not take down
               // the transport thread this runs on.
@@ -514,18 +556,17 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     validateDefault(defaultValue);
 
     ServedDefinitions snapshot = served;
-    Config definition = snapshot == null ? null : snapshot.configs().get(configKey);
-    Map<String, Segment> segments = snapshot == null ? Map.of() : snapshot.segments();
-    return evaluate(configKey, definition, defaultValue, context, segments);
+    return evaluate(
+        configKey, defaultValue, context, snapshot == null ? ServedDefinitions.NONE : snapshot);
   }
 
   private ConfigEvaluation evaluate(
       String configKey,
-      Config definition,
       Object defaultValue,
       Context suppliedContext,
-      Map<String, Segment> segments) {
+      ServedDefinitions definitions) {
     Context context = acceptedContextOf(suppliedContext);
+    Config definition = definitions.configs().get(configKey);
     if (definition == null) {
       EvaluationReason reason =
           isReady() ? EvaluationReason.CONFIG_STATE_MISSING : EvaluationReason.CLIENT_NOT_READY;
@@ -546,7 +587,10 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
 
     ServedConfig served =
         evaluator.evaluateWithReason(
-            definition, new EvaluationContext(context, metadata), segments);
+            definition,
+            new EvaluationContext(context, metadata),
+            definitions.segments(),
+            definitions.configsById());
     ConfigType type = served.state().type();
     ParseResult result = ValueParser.parse(served, defaultValue);
     logger.debug("[ConfigDirectorClient] Evaluated {} to {}", configKey, result.value());
@@ -634,7 +678,10 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     definitions.forEach(
         (key, config) -> {
           if (requested == null || requested.contains(key)) {
-            evaluated.put(key, evaluator.evaluate(config, evaluationContext, snapshot.segments()));
+            evaluated.put(
+                key,
+                evaluator.evaluate(
+                    config, evaluationContext, snapshot.segments(), snapshot.configsById()));
           }
         });
     return evaluated;

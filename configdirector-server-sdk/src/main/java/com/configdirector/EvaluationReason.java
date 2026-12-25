@@ -15,6 +15,13 @@ public enum EvaluationReason {
    */
   ROLLOUT_SKIPPED_NO_IDENTIFIER,
 
+  /**
+   * The config's not-met value was returned because the context does not meet the config's
+   * prerequisites. {@linkplain ConfigEvaluation#isDefault() isDefault} is false, since that value
+   * came from ConfigDirector.
+   */
+  PREREQUISITE_NOT_MET,
+
   /** The SDK holds no config by that key, so the in-code default value was returned. */
   CONFIG_STATE_MISSING,
 

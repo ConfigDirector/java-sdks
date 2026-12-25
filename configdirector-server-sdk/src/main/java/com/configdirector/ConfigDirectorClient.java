@@ -22,10 +22,11 @@ import java.util.function.Consumer;
  * error and evaluates exactly as if no context had been supplied.
  *
  * <p>Watching mirrors that: one watch per type, each in the same two forms. A watch fires whenever
- * an update carries its key or a segment its targeting rules use, with the value evaluated afresh,
- * and whenever a full update no longer carries it, with the default. Handlers run on the transport
- * thread, or for an offline client on the thread that calls {@link #initialize()}, so one that
- * blocks delays later updates.
+ * an update carries its key or a segment its targeting rules use, or does so for a config it has as
+ * a prerequisite, directly or through a chain, with the value evaluated afresh, and whenever a full
+ * update no longer carries it, with the default. Handlers run on the transport thread, or for an
+ * offline client on the thread that calls {@link #initialize()}, so one that blocks delays later
+ * updates.
  *
  * <p>{@link #track(String, Context, TrackOptions)} reports that something happened, such as a
  * completed checkout.
@@ -503,7 +504,8 @@ public interface ConfigDirectorClient extends AutoCloseable {
    * Calls {@code handler} every time new config state arrives.
    *
    * @param handler receives the keys the update carried or whose targeting rules use a segment it
-   *     carried, and the keys it removed
+   *     carried, the keys of the configs that depend on those through their prerequisites, and the
+   *     keys it removed
    * @return a handle that cancels this registration
    */
   Subscription onConfigsUpdated(Consumer<ConfigsUpdatedEvent> handler);

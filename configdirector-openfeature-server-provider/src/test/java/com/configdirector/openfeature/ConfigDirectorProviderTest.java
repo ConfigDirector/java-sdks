@@ -139,6 +139,19 @@ class ConfigDirectorProviderTest {
         + "}]}";
   }
 
+  private static String newCheckoutForAna() {
+    return config("new-checkout", "boolean", "false", rule("identifier", null, "ana", "true"));
+  }
+
+  private static String expressPayRequiringNewCheckout() {
+    return "\"express-pay\":{\"id\":\"id-express-pay\",\"key\":\"express-pay\",\"type\":\"boolean\","
+        + "\"variations\":[],\"target\":{\"defaultValue\":\"true\","
+        + "\"defaultValueId\":\"value-id-express-pay-enabled\",\"prerequisites\":["
+        + "{\"configId\":\"id-new-checkout\",\"operator\":\"is one of\",\"targetValues\":[\"true\"]}],"
+        + "\"prerequisitesNotMetValue\":\"false\","
+        + "\"prerequisitesNotMetValueId\":\"value-id-express-pay-not-met\",\"rules\":[]}}";
+  }
+
   private Consumer<ClientOptions> connectingToTheServer(Duration timeout) {
     String url = server.url();
     return options -> options.connection(connection -> connection.url(url).timeout(timeout));
@@ -281,6 +294,34 @@ class ConfigDirectorProviderTest {
     assertThat(details.getValue()).isFalse();
     assertThat(details.getVariant()).isEqualTo("dv-new-checkout");
     assertThat(details.getReason()).isEqualTo(Reason.DEFAULT.toString());
+  }
+
+  @Test
+  void resolves_a_context_that_fails_a_prerequisite_to_the_not_met_value_as_default() {
+    Client client =
+        clientServing(bundleOf(newCheckoutForAna(), expressPayRequiringNewCheckout()));
+
+    FlagEvaluationDetails<Boolean> details =
+        client.getBooleanDetails("express-pay", true, new ImmutableContext("cleo"));
+
+    assertThat(details.getValue()).isFalse();
+    assertThat(details.getVariant()).isEqualTo("value-id-express-pay-not-met");
+    assertThat(details.getReason()).isEqualTo(Reason.DEFAULT.toString());
+    assertThat(details.getErrorCode()).isNull();
+  }
+
+  @Test
+  void resolves_a_context_that_meets_a_prerequisite_to_the_value_the_targeting_rules_serve() {
+    Client client =
+        clientServing(bundleOf(newCheckoutForAna(), expressPayRequiringNewCheckout()));
+
+    FlagEvaluationDetails<Boolean> details =
+        client.getBooleanDetails("express-pay", false, new ImmutableContext("ana"));
+
+    assertThat(details.getValue()).isTrue();
+    assertThat(details.getVariant()).isEqualTo("value-id-express-pay-enabled");
+    assertThat(details.getReason()).isEqualTo(Reason.TARGETING_MATCH.toString());
+    assertThat(details.getErrorCode()).isNull();
   }
 
   @Test
@@ -762,6 +803,29 @@ class ConfigDirectorProviderTest {
         .atMost(TIMEOUT)
         .untilAsserted(
             () -> assertThat(client.getStringValue("greeting", "Hello")).isEqualTo("Ciao"));
+  }
+
+  @Test
+  void emits_configuration_changed_with_a_flag_whose_prerequisite_config_an_update_carried() {
+    List<EventDetails> changes = new CopyOnWriteArrayList<>();
+    api.onProviderConfigurationChanged(changes::add);
+    Client client =
+        clientServing(
+            bundleOf(
+                newCheckoutForAna(),
+                expressPayRequiringNewCheckout(),
+                config("greeting", "string", "Bye")));
+
+    server.send(deltaOf(config("new-checkout", "boolean", "true")));
+
+    await()
+        .atMost(TIMEOUT)
+        .untilAsserted(
+            () ->
+                assertThat(changes)
+                    .extracting(EventDetails::getFlagsChanged)
+                    .contains(List.of("express-pay", "new-checkout")));
+    assertThat(client.getBooleanValue("express-pay", false, new ImmutableContext("cleo"))).isTrue();
   }
 
   @Test
