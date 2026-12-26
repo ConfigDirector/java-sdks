@@ -312,12 +312,14 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     boolean firstBundle;
     List<String> removedKeys = List.of();
     Map<String, List<Watcher>> affected = new LinkedHashMap<>();
+    Map<String, Config> previouslyServed;
     ServedDefinitions published;
     synchronized (lock) {
       if (closed) {
         return;
       }
       ServedDefinitions current = served;
+      previouslyServed = current == null ? Map.of() : current.configs();
       Map<String, Config> merged;
       Map<String, Segment> segments;
       if (current == null || bundle.kind() == ConfigBundle.BundleKind.FULL) {
@@ -346,7 +348,7 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
       published = served;
     }
 
-    List<String> keys = keysUpdatedBy(bundle, published.configs());
+    List<String> keys = keysUpdatedBy(bundle, published.configs(), previouslyServed);
 
     // Snapshotted outside the lock, so a user callback cannot observe the list being edited from
     // under it.
@@ -402,7 +404,8 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     return absent;
   }
 
-  private static List<String> keysUpdatedBy(ConfigBundle bundle, Map<String, Config> served) {
+  private static List<String> keysUpdatedBy(
+      ConfigBundle bundle, Map<String, Config> served, Map<String, Config> previouslyServed) {
     Set<String> updated = new TreeSet<>();
     served.forEach(
         (key, definition) -> {
@@ -410,30 +413,37 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
             updated.add(key);
           }
         });
-    return List.copyOf(withDependentConfigKeys(updated, served));
+    return List.copyOf(withDependentConfigKeys(updated, served, previouslyServed));
   }
 
   private static Set<String> withDependentConfigKeys(
-      Set<String> updatedKeys, Map<String, Config> served) {
+      Set<String> updatedKeys, Map<String, Config> served, Map<String, Config> previouslyServed) {
     Set<String> listedKeys = new TreeSet<>(updatedKeys);
-    Set<String> newlyListedKeys = updatedKeys;
-    while (!newlyListedKeys.isEmpty()) {
-      Set<String> newlyListedConfigIds = new HashSet<>();
-      for (String key : newlyListedKeys) {
-        newlyListedConfigIds.add(served.get(key).id());
-      }
+    Set<String> newlyListedConfigIds = configIdsUnder(updatedKeys, served);
+    newlyListedConfigIds.addAll(configIdsUnder(updatedKeys, previouslyServed));
+    while (!newlyListedConfigIds.isEmpty()) {
       Set<String> dependentKeys = new HashSet<>();
-      served.forEach(
-          (key, definition) -> {
-            if (!listedKeys.contains(key)
-                && hasPrerequisiteOnAnyConfig(definition, newlyListedConfigIds)) {
-              dependentKeys.add(key);
-            }
-          });
+      for (Map.Entry<String, Config> entry : served.entrySet()) {
+        if (!listedKeys.contains(entry.getKey())
+            && hasPrerequisiteOnAnyConfig(entry.getValue(), newlyListedConfigIds)) {
+          dependentKeys.add(entry.getKey());
+        }
+      }
       listedKeys.addAll(dependentKeys);
-      newlyListedKeys = dependentKeys;
+      newlyListedConfigIds = configIdsUnder(dependentKeys, served);
     }
     return listedKeys;
+  }
+
+  private static Set<String> configIdsUnder(Set<String> keys, Map<String, Config> configs) {
+    Set<String> configIds = new HashSet<>();
+    configs.forEach(
+        (key, config) -> {
+          if (keys.contains(key)) {
+            configIds.add(config.id());
+          }
+        });
+    return configIds;
   }
 
   private static boolean hasPrerequisiteOnAnyConfig(Config definition, Set<String> configIds) {

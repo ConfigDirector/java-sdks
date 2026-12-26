@@ -39,7 +39,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the server carries a config, the watchers of every config that has it as a prerequisite, directly
   or through a chain, are called with the newly evaluated value, and `ConfigsUpdatedEvent.keys()`
   lists those configs beside the configs the update carried. The same holds when an update carries a
-  segment that the targeting rules of a prerequisite config use.
+  segment that the targeting rules of a prerequisite config use, and when an update gives a
+  prerequisite config's key to another config.
 
 ## [1.12.0] - 2026-12-15
 

@@ -872,5 +872,23 @@ class PrerequisitesTest {
       assertThat(client.getString("chain-2", "in-code default")).isEqualTo("open");
       assertThat(client.getString("chain-1", "in-code default")).isEqualTo("closed");
     }
+
+    @Test
+    void call_the_watchers_of_a_dependent_config_when_its_prerequisite_configs_key_goes_to_another_id()
+        throws Exception {
+      startedClient(fullSetOf("", chainConfigRequiring(1, 2), chainConfigServing(2, "open")));
+      recordUpdates();
+      List<String> dependentConfigValues = new CopyOnWriteArrayList<>();
+      client.watchString("chain-1", "in-code default", dependentConfigValues::add);
+      client.initialize();
+
+      push(deltaOf("", chainConfigServing(2, "open").replace("chain-id-2", "chain-id-3")));
+      awaitTwoUpdates();
+
+      assertTheSecondUpdateListed("chain-1", "chain-2");
+      await()
+          .atMost(TIMEOUT)
+          .untilAsserted(() -> assertThat(dependentConfigValues).containsExactly("open", "closed"));
+    }
   }
 }

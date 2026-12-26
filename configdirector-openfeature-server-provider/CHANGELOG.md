@@ -30,8 +30,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `PROVIDER_CONFIGURATION_CHANGED` now lists in `flagsChanged` the flags that depend on a config an
   update carried: every config that has it as a prerequisite, directly or through a chain, beside the
   configs the update carried. The same holds when an update carries a segment that the targeting rules
-  of a prerequisite config use. The change is in `com.configdirector:server-sdk`, which this release
-  will require.
+  of a prerequisite config use, and when an update gives a prerequisite config's key to another
+  config. The change is in `com.configdirector:server-sdk`, which this release will require.
 
 ## [1.10.0] - 2026-12-15
 
