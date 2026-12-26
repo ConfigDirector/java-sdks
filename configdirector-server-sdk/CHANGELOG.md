@@ -19,7 +19,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `isDefault()` false. A not-met value that cannot be read as the requested type returns the in-code
   default value with the reason any other such value gets, for example `TYPE_MISMATCH`. A
   prerequisite is also not met when its config is not among the configs the SDK was sent, or when
-  checking it would evaluate a sixth config of a chain of prerequisites.
+  checking it would evaluate a sixth config of a chain of prerequisites. A prerequisite on a
+  renamed config is checked against the newest definition the SDK was sent for that config, under
+  its current key or an old one.
 - Checking a prerequisite is not an evaluation of the config it names: no `ConfigEvaluatedEvent` is
   emitted for that config, and ConfigDirector counts no evaluation of it. The evaluation
   ConfigDirector receives for the config that was read carries the not-met value and the reason, and

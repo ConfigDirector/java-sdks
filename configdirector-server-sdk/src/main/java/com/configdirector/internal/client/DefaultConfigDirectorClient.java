@@ -337,7 +337,12 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
         segments.putAll(bundle.segments());
         firstBundle = false;
       }
-      served = new ServedDefinitions(Collections.unmodifiableMap(merged), Collections.unmodifiableMap(segments));
+      Map<String, Config> previousConfigsById = current == null ? Map.of() : current.configsById();
+      served =
+          new ServedDefinitions(
+              Collections.unmodifiableMap(merged),
+              Collections.unmodifiableMap(segments),
+              newestConfigsById(previousConfigsById, merged, bundle.configs()));
       published = served;
     }
 
@@ -369,19 +374,21 @@ public final class DefaultConfigDirectorClient implements ConfigDirectorClient {
       Map<String, Segment> segments,
       Map<String, Config> configsById) {
 
-    private static final ServedDefinitions NONE = new ServedDefinitions(Map.of(), Map.of());
+    private static final ServedDefinitions NONE =
+        new ServedDefinitions(Map.of(), Map.of(), Map.of());
+  }
 
-    ServedDefinitions(Map<String, Config> configs, Map<String, Segment> segments) {
-      this(configs, segments, configsByIdOf(configs));
-    }
+  private static Map<String, Config> newestConfigsById(
+      Map<String, Config> previousConfigsById,
+      Map<String, Config> heldConfigs,
+      Map<String, Config> receivedConfigs) {
+    Set<String> heldConfigIds = new HashSet<>();
+    heldConfigs.values().forEach(config -> heldConfigIds.add(config.id()));
 
-    private static Map<String, Config> configsByIdOf(Map<String, Config> configs) {
-      Map<String, Config> configsById = new HashMap<>();
-      for (Config config : configs.values()) {
-        configsById.put(config.id(), config);
-      }
-      return Collections.unmodifiableMap(configsById);
-    }
+    Map<String, Config> newestConfigsById = new HashMap<>(previousConfigsById);
+    newestConfigsById.keySet().retainAll(heldConfigIds);
+    receivedConfigs.values().forEach(config -> newestConfigsById.put(config.id(), config));
+    return Collections.unmodifiableMap(newestConfigsById);
   }
 
   private static List<String> keysAbsentFrom(

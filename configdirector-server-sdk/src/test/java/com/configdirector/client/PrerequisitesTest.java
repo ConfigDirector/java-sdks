@@ -203,6 +203,11 @@ class PrerequisitesTest {
         + "\"rules\":[]}}";
   }
 
+  private static String chainConfigUnderItsOldKey(int position, String value) {
+    return chainConfigServing(position, value)
+        .replace("\"chain-" + position + "\"", "\"old-chain-" + position + "\"");
+  }
+
   private static String fullSetOf(String segments, String... configs) {
     return payloadOf("full", segments, configs);
   }
@@ -271,6 +276,7 @@ class PrerequisitesTest {
     TestHttpServer.Session stream = streams.poll(5, TimeUnit.SECONDS);
     assertThat(stream).isNotNull();
     stream.send("data: " + delta + "\n\n");
+    streams.add(stream);
   }
 
   private JsonArray evaluationEntriesSentOnClosing() {
@@ -791,6 +797,80 @@ class PrerequisitesTest {
       awaitTwoUpdates();
 
       assertTheSecondUpdateListed("chain-1", "chain-2");
+    }
+
+    @Test
+    void check_a_prerequisite_on_a_renamed_config_against_the_delta_that_carried_only_its_current_key()
+        throws Exception {
+      startedClient(
+          fullSetOf(
+              "",
+              chainConfigRequiring(1, 2),
+              chainConfigServing(2, "shut"),
+              chainConfigUnderItsOldKey(2, "shut")));
+      recordUpdates();
+      client.initialize();
+
+      push(deltaOf("", chainConfigServing(2, "open")));
+      await().atMost(TIMEOUT).until(() -> updates.size() == 2);
+
+      assertThat(client.getString("chain-2", "in-code default")).isEqualTo("open");
+      assertThat(client.getString("chain-1", "in-code default")).isEqualTo("open");
+    }
+
+    @Test
+    void keep_checking_a_renamed_prerequisite_configs_newest_definition_after_a_delta_of_another_config()
+        throws Exception {
+      startedClient(
+          fullSetOf(
+              "",
+              chainConfigRequiring(1, 2),
+              chainConfigServing(2, "shut"),
+              chainConfigUnderItsOldKey(2, "shut")));
+      recordUpdates();
+      client.initialize();
+
+      push(deltaOf("", chainConfigServing(2, "open")));
+      await().atMost(TIMEOUT).until(() -> updates.size() == 2);
+      push(deltaOf("", chainConfigServing(3, "open")));
+      await().atMost(TIMEOUT).until(() -> updates.size() == 3);
+
+      assertThat(client.getString("chain-1", "in-code default")).isEqualTo("open");
+    }
+
+    @Test
+    void keep_serving_the_old_key_of_a_renamed_config_after_a_delta_that_carries_only_its_new_key()
+        throws Exception {
+      startedClient(
+          fullSetOf(
+              "",
+              chainConfigUnderItsOldKey(2, "open")));
+      recordUpdates();
+      client.initialize();
+
+      push(deltaOf("", chainConfigServing(2, "open")));
+      await().atMost(TIMEOUT).until(() -> updates.size() == 2);
+
+      assertThat(client.getString("chain-2", "in-code default")).isEqualTo("open");
+      assertThat(client.getString("old-chain-2", "in-code default")).isEqualTo("open");
+    }
+
+    @Test
+    void stop_meeting_a_prerequisite_once_its_configs_key_belongs_to_a_config_with_another_id()
+        throws Exception {
+      startedClient(
+          fullSetOf(
+              "",
+              chainConfigRequiring(1, 2),
+              chainConfigServing(2, "open")));
+      recordUpdates();
+      client.initialize();
+
+      push(deltaOf("", chainConfigServing(2, "open").replace("chain-id-2", "chain-id-3")));
+      await().atMost(TIMEOUT).until(() -> updates.size() == 2);
+
+      assertThat(client.getString("chain-2", "in-code default")).isEqualTo("open");
+      assertThat(client.getString("chain-1", "in-code default")).isEqualTo("closed");
     }
   }
 }
