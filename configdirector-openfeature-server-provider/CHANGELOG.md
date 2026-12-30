@@ -8,6 +8,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-30
+
 ### Added
 
 - Configs can now have prerequisites. A config with prerequisites runs its targeting rules only for a

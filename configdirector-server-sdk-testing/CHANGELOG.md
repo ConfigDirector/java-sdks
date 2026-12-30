@@ -10,6 +10,14 @@ checks when a test client is created.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-30
+
+### Changed
+
+- Released with `com.configdirector:server-sdk` 1.13.0, which evaluates a config's prerequisites. A
+  test client serves the values a test gives it, which have no prerequisites, so its behavior and
+  the testing API are unchanged.
+
 ## [1.12.0] - 2026-12-15
 
 ### Changed
